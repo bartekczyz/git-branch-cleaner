@@ -4,6 +4,7 @@
 pub mod messages;
 pub mod model;
 pub mod refs;
+pub mod report;
 pub mod ui;
 
 use crate::messages::EMPTY_HINT;
