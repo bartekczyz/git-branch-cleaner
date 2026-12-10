@@ -1,0 +1,262 @@
+//! Parsing git's machine-readable output, and checks on values passed to git.
+//! Pure: no host calls.
+
+use openidea_plugin::ProcessOutput;
+use std::collections::BTreeSet;
+
+/// Oldest git with every command and format atom used here (`%(worktreepath)`).
+pub const MIN_GIT: (u32, u32) = (2, 23);
+
+/// `git for-each-ref` format of the branch listing: full refname, HEAD marker (`*` or
+/// space), upstream refname, upstream track (`[gone]`, `[ahead 1]`, …) and the path of
+/// the worktree that has the branch checked out. TAB-separated: refnames cannot contain
+/// TAB, and the path, which can, comes last.
+pub const BRANCH_FORMAT: &str = "--format=%(refname)%09%(HEAD)%09%(upstream)%09%(upstream:track)%09%(worktreepath)";
+
+/// `git for-each-ref` format of the not-merged listing: one full refname per line.
+pub const REFNAME_FORMAT: &str = "--format=%(refname)";
+
+const HEADS: &str = "refs/heads/";
+
+/// `(major, minor)` from `git version` output such as
+/// `git version 2.39.3 (Apple Git-145)` or `git version 2.45.1.windows.1`.
+pub fn parse_git_version(stdout: &str) -> Option<(u32, u32)> {
+    let rest = stdout.trim().strip_prefix("git version ")?;
+    let mut numbers = rest.split(|c: char| !c.is_ascii_digit());
+    let major = numbers.next()?.parse().ok()?;
+    let minor = numbers.next()?.parse().ok()?;
+    Some((major, minor))
+}
+
+/// Whether this plugin can work with that git version.
+pub fn is_supported(version: (u32, u32)) -> bool {
+    version >= MIN_GIT
+}
+
+/// One line of the [`BRANCH_FORMAT`] listing.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LocalBranch {
+    /// Short name, e.g. `feature/x`.
+    pub name: String,
+    /// Checked out in the current worktree.
+    pub is_head: bool,
+    /// Configured upstream refname; empty when none.
+    pub upstream: String,
+    /// `%(upstream:track)`: `[gone]` when the upstream ref no longer exists.
+    pub track: String,
+    /// Worktree that has the branch checked out; empty when none.
+    pub worktree: String,
+}
+
+impl LocalBranch {
+    /// Offered for deletion: no upstream or a gone one, and not checked out anywhere.
+    pub fn is_candidate(&self) -> bool {
+        !self.is_head && self.worktree.is_empty() && (self.upstream.is_empty() || self.track == "[gone]")
+    }
+}
+
+/// Parses the [`BRANCH_FORMAT`] listing. Any unexpected line is an error (fail closed).
+pub fn parse_branches(stdout: &str) -> Result<Vec<LocalBranch>, String> {
+    stdout
+        .lines()
+        .filter(|line| !line.is_empty())
+        .map(|line| {
+            let fields: Vec<&str> = line.splitn(5, '\t').collect();
+            let &[refname, head, upstream, track, worktree] = fields.as_slice() else {
+                return Err(format!("unexpected git output: {line}"));
+            };
+            Ok(LocalBranch {
+                name: short_name(refname)?,
+                is_head: head == "*",
+                upstream: upstream.to_owned(),
+                track: track.to_owned(),
+                worktree: worktree.to_owned(),
+            })
+        })
+        .collect()
+}
+
+/// Names of the candidates, sorted (byte order, as git sorts refnames).
+pub fn candidate_names(branches: &[LocalBranch]) -> Vec<String> {
+    let mut names: Vec<String> = branches.iter().filter(|b| b.is_candidate()).map(|b| b.name.clone()).collect();
+    names.sort();
+    names
+}
+
+/// Parses a [`REFNAME_FORMAT`] listing into short branch names.
+pub fn parse_ref_names(stdout: &str) -> Result<BTreeSet<String>, String> {
+    stdout.lines().filter(|line| !line.is_empty()).map(short_name).collect()
+}
+
+fn short_name(refname: &str) -> Result<String, String> {
+    match refname.strip_prefix(HEADS) {
+        Some(name) if !name.is_empty() => Ok(name.to_owned()),
+        _ => Err(format!("unexpected ref: {refname}")),
+    }
+}
+
+/// The process exited with status 0.
+pub fn succeeded(out: &ProcessOutput) -> bool {
+    out.status == Some(0)
+}
+
+/// What to tell the user about a failed git run: its stderr, else its stdout, else the status.
+pub fn failure_message(out: &ProcessOutput) -> String {
+    let text = if out.stderr.trim().is_empty() { out.stdout.trim() } else { out.stderr.trim() };
+    match (text.is_empty(), out.status) {
+        (false, _) => text.to_owned(),
+        (true, Some(code)) => format!("git exited with status {code}"),
+        (true, None) => "git was terminated by a signal".to_owned(),
+    }
+}
+
+/// A branch name that is safe to pass to git as an argument.
+pub fn is_safe_branch_name(name: &str) -> bool {
+    !name.is_empty() && !name.starts_with('-') && !name.chars().any(|c| c.is_control() || c.is_whitespace())
+}
+
+/// A full SHA-1 (40) or SHA-256 (64) object id in hex.
+pub fn is_object_id(id: &str) -> bool {
+    matches!(id.len(), 40 | 64) && id.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn out(status: Option<i32>, stdout: &str, stderr: &str) -> ProcessOutput {
+        ProcessOutput { status, stdout: stdout.into(), stderr: stderr.into() }
+    }
+
+    #[test]
+    fn parses_git_versions() {
+        assert_eq!(parse_git_version("git version 2.39.3 (Apple Git-145)\n"), Some((2, 39)));
+        assert_eq!(parse_git_version("git version 2.45.1.windows.1"), Some((2, 45)));
+        assert_eq!(parse_git_version("git version 2.23.0"), Some((2, 23)));
+        assert_eq!(parse_git_version("git version 3"), None);
+        assert_eq!(parse_git_version("hg version 2.30"), None);
+        assert_eq!(parse_git_version(""), None);
+    }
+
+    #[test]
+    fn supports_git_2_23_and_newer() {
+        assert!(!is_supported((2, 22)));
+        assert!(!is_supported((1, 99)));
+        assert!(is_supported((2, 23)));
+        assert!(is_supported((2, 54)));
+        assert!(is_supported((3, 0)));
+    }
+
+    #[test]
+    fn parses_the_branch_listing() {
+        let stdout = "refs/heads/main\t*\trefs/remotes/origin/main\t\t\n\
+                      refs/heads/feature/x\t \t\t\t\n\
+                      refs/heads/old\t \trefs/remotes/origin/old\t[gone]\t\n\
+                      refs/heads/wt\t \t\t\t/tmp/my\tworktree\n";
+        let branches = parse_branches(stdout).unwrap();
+        assert_eq!(branches.len(), 4);
+        assert_eq!(
+            branches[0],
+            LocalBranch {
+                name: "main".into(),
+                is_head: true,
+                upstream: "refs/remotes/origin/main".into(),
+                track: String::new(),
+                worktree: String::new(),
+            }
+        );
+        assert_eq!(branches[1].name, "feature/x");
+        assert!(!branches[1].is_head);
+        assert_eq!(branches[2].track, "[gone]");
+        assert_eq!(branches[3].worktree, "/tmp/my\tworktree");
+    }
+
+    #[test]
+    fn parses_crlf_and_empty_output() {
+        assert_eq!(parse_branches("").unwrap(), vec![]);
+        let branches = parse_branches("refs/heads/a\t \t\t\t\r\n").unwrap();
+        assert_eq!(branches[0].name, "a");
+        assert_eq!(branches[0].worktree, "");
+    }
+
+    #[test]
+    fn rejects_unexpected_branch_lines() {
+        assert!(parse_branches("refs/heads/a\t \t\n").is_err());
+        assert!(parse_branches("refs/tags/v1\t \t\t\t\n").is_err());
+        assert!(parse_branches("refs/heads/\t \t\t\t\n").is_err());
+    }
+
+    fn branch(name: &str, head: bool, upstream: &str, track: &str, worktree: &str) -> LocalBranch {
+        LocalBranch {
+            name: name.into(),
+            is_head: head,
+            upstream: upstream.into(),
+            track: track.into(),
+            worktree: worktree.into(),
+        }
+    }
+
+    #[test]
+    fn classifies_candidates() {
+        assert!(branch("local", false, "", "", "").is_candidate(), "no upstream");
+        assert!(branch("gone", false, "refs/remotes/origin/gone", "[gone]", "").is_candidate(), "upstream gone");
+        assert!(!branch("live", false, "refs/remotes/origin/live", "", "").is_candidate(), "live upstream");
+        assert!(!branch("ahead", false, "refs/remotes/origin/ahead", "[ahead 2]", "").is_candidate());
+        assert!(!branch("current", true, "", "", "/repo").is_candidate(), "current branch");
+        assert!(!branch("current", true, "", "", "").is_candidate(), "HEAD marker alone excludes");
+        assert!(!branch("other-wt", false, "", "", "/repo-wt").is_candidate(), "checked out in another worktree");
+        assert!(!branch("gone-wt", false, "refs/remotes/o/g", "[gone]", "/wt").is_candidate());
+    }
+
+    #[test]
+    fn candidate_names_are_sorted() {
+        let branches = vec![
+            branch("zeta", false, "", "", ""),
+            branch("main", true, "", "", "/repo"),
+            branch("Alpha", false, "", "", ""),
+            branch("alpha", false, "", "", ""),
+            branch("tracked", false, "refs/remotes/origin/tracked", "", ""),
+        ];
+        assert_eq!(candidate_names(&branches), vec!["Alpha", "alpha", "zeta"]);
+    }
+
+    #[test]
+    fn parses_ref_names() {
+        let names = parse_ref_names("refs/heads/b\nrefs/heads/a/x\n\n").unwrap();
+        assert_eq!(names.into_iter().collect::<Vec<_>>(), vec!["a/x", "b"]);
+        assert!(parse_ref_names("").unwrap().is_empty());
+        assert!(parse_ref_names("  a\n").is_err(), "not machine-readable output");
+    }
+
+    #[test]
+    fn reports_failures() {
+        assert!(succeeded(&out(Some(0), "", "")));
+        assert!(!succeeded(&out(Some(1), "", "")));
+        assert!(!succeeded(&out(None, "", "")));
+        assert_eq!(failure_message(&out(Some(1), "x", "  error: boom\n")), "error: boom");
+        assert_eq!(failure_message(&out(Some(1), "fatal: out\n", " \n")), "fatal: out");
+        assert_eq!(failure_message(&out(Some(128), "", "")), "git exited with status 128");
+        assert_eq!(failure_message(&out(None, "", "")), "git was terminated by a signal");
+    }
+
+    #[test]
+    fn validates_branch_names() {
+        assert!(is_safe_branch_name("feature/x-1"));
+        assert!(is_safe_branch_name("ünïcode"));
+        assert!(!is_safe_branch_name(""));
+        assert!(!is_safe_branch_name("-D"));
+        assert!(!is_safe_branch_name("--upload-pack=evil"));
+        assert!(!is_safe_branch_name("a b"));
+        assert!(!is_safe_branch_name("a\nb"));
+    }
+
+    #[test]
+    fn validates_object_ids() {
+        assert!(is_object_id(&"a".repeat(40)));
+        assert!(is_object_id(&"0123456789abcdef".repeat(4)));
+        assert!(is_object_id(&"ABCDEF0123".repeat(4)));
+        assert!(!is_object_id(&"a".repeat(39)));
+        assert!(!is_object_id(&"g".repeat(40)));
+        assert!(!is_object_id("HEAD"));
+    }
+}
