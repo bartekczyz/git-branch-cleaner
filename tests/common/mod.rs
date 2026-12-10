@@ -72,11 +72,19 @@ pub struct FakeGit {
     pub unmerged_error: Option<String>,
     /// Branch whose `git branch -d` fails for another reason, with this stderr.
     pub delete_error: Option<(String, String)>,
+    /// Branch whose restore (`git branch <name> <sha>`) is cancelled by the host.
+    pub restore_cancelled: Option<String>,
 }
 
 impl Default for FakeGit {
     fn default() -> Self {
-        Self { version: "git version 2.54.0\n".into(), branches: Vec::new(), unmerged_error: None, delete_error: None }
+        Self {
+            version: "git version 2.54.0\n".into(),
+            branches: Vec::new(),
+            unmerged_error: None,
+            delete_error: None,
+            restore_cancelled: None,
+        }
     }
 }
 
@@ -147,6 +155,9 @@ impl FakeGit {
             }
             ["branch", "-D", name] => self.remove(name),
             ["branch", name, sha] => {
+                if self.restore_cancelled.as_deref() == Some(*name) {
+                    return Err(Error::Cancelled);
+                }
                 if self.find(name).is_some() {
                     return exit(128, &format!("fatal: a branch named '{name}' already exists"));
                 }

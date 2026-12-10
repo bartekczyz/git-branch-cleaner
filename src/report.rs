@@ -274,6 +274,12 @@ mod tests {
     }
 
     #[test]
+    fn restore_plan_accepts_names_with_unicode_spaces() {
+        let plan = RestorePlan { root: "/repo".into(), branches: vec![("fix\u{a0}it".into(), SHA.into())] };
+        assert_eq!(decode_restore(&encode_restore(&plan).unwrap()), Ok(plan));
+    }
+
+    #[test]
     fn oversized_restore_plan_is_dropped() {
         let branches = (0..2000).map(|i| (format!("feature/branch-{i}"), SHA.to_owned())).collect();
         assert_eq!(encode_restore(&RestorePlan { root: "/repo".into(), branches }), None);

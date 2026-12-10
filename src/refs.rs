@@ -110,9 +110,11 @@ pub fn failure_message(out: &ProcessOutput) -> String {
     }
 }
 
-/// A branch name that is safe to pass to git as an argument.
+/// A branch name that is safe to pass to git as an argument. Like git's own refname
+/// rule, only ASCII whitespace and control characters are refused, so any branch git
+/// could create (e.g. with a no-break space) can be restored.
 pub fn is_safe_branch_name(name: &str) -> bool {
-    !name.is_empty() && !name.starts_with('-') && !name.chars().any(|c| c.is_control() || c.is_whitespace())
+    !name.is_empty() && !name.starts_with('-') && !name.chars().any(|c| c.is_ascii_whitespace() || c.is_ascii_control())
 }
 
 /// A full SHA-1 (40) or SHA-256 (64) object id in hex.
@@ -248,6 +250,12 @@ mod tests {
         assert!(!is_safe_branch_name("--upload-pack=evil"));
         assert!(!is_safe_branch_name("a b"));
         assert!(!is_safe_branch_name("a\nb"));
+        assert!(!is_safe_branch_name("a\tb"));
+        assert!(!is_safe_branch_name("a\u{7f}b"));
+        // git allows non-ASCII whitespace and C1 controls in ref names.
+        assert!(is_safe_branch_name("a\u{a0}b"));
+        assert!(is_safe_branch_name("a\u{2003}b"));
+        assert!(is_safe_branch_name("a\u{85}b"));
     }
 
     #[test]

@@ -5,9 +5,34 @@ use git_branch_cleaner::refs::{BRANCH_FORMAT, REFNAME_FORMAT, candidate_names, p
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
-/// Runs git in `dir`, isolated from the user's and the system's git config.
+/// Repository-locating variables (`git rev-parse --local-env-vars`) that git sets for
+/// hooks and `rebase --exec`; inherited, they would point the commands at the outer repo.
+const REPO_ENV: &[&str] = &[
+    "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+    "GIT_CONFIG",
+    "GIT_CONFIG_PARAMETERS",
+    "GIT_CONFIG_COUNT",
+    "GIT_OBJECT_DIRECTORY",
+    "GIT_DIR",
+    "GIT_WORK_TREE",
+    "GIT_IMPLICIT_WORK_TREE",
+    "GIT_GRAFT_FILE",
+    "GIT_INDEX_FILE",
+    "GIT_NO_REPLACE_OBJECTS",
+    "GIT_REPLACE_REF_BASE",
+    "GIT_PREFIX",
+    "GIT_SHALLOW_FILE",
+    "GIT_COMMON_DIR",
+];
+
+/// Runs git in `dir`, isolated from the user's and the system's git config and from
+/// any repository inherited through the environment.
 fn git(dir: &Path, args: &[&str]) -> Output {
-    Command::new("git")
+    let mut command = Command::new("git");
+    for var in REPO_ENV {
+        command.env_remove(var);
+    }
+    command
         .current_dir(dir)
         .env("GIT_CONFIG_GLOBAL", "/dev/null")
         .env("GIT_CONFIG_NOSYSTEM", "1")

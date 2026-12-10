@@ -68,6 +68,19 @@ fn restore_reports_branches_that_cannot_be_recreated() {
 }
 
 #[test]
+fn a_cancelled_restore_still_reports_what_was_restored_and_reloads() {
+    let (host, git) = install(sample());
+    let mut plugin = BranchCleaner::default();
+    let arg = delete_defaults(&host, &mut plugin);
+    git.borrow_mut().restore_cancelled = Some("zeta".into());
+
+    assert_eq!(restore(&mut plugin, &host, Some(&arg)), Err(Error::Cancelled));
+
+    assert_eq!(host.notifications().last().map(|n| n.body.as_str()), Some("Restored 1 branch: gone"));
+    assert_eq!(rows(&mut plugin, &host), Ok(vec![row("alpha", false), row("gone", true)]));
+}
+
+#[test]
 fn restore_rejects_bad_arguments_without_running_git() {
     let (host, _git) = install(sample());
     let mut plugin = BranchCleaner::default();

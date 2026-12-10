@@ -135,12 +135,24 @@ impl BranchCleaner {
             |name| git::delete_branch(&git, name),
         );
         drop(task);
-        notify_deleted(&summarize(&outcomes, not_processed), &root)?;
-        self.load(&project, root)
+        let notified = notify_deleted(&summarize(&outcomes, not_processed), &root);
+        self.reload_after_delete(&project, root, notified)
+    }
+
+    /// Reloads the list after a delete batch, even when reporting it failed.
+    fn reload_after_delete(
+        &mut self,
+        project: &Project,
+        root: String,
+        notified: Result<(), Error>,
+    ) -> Result<(), Error> {
+        let reloaded = self.load(project, root);
+        notified.and(reloaded)
     }
 
     /// The Restore action: re-creates deleted branches at their old tips.
-    /// Always refreshes the view, whatever happened.
+    /// Always refreshes the view, whatever happened. A cancel stops the loop but still
+    /// reports and reloads what was restored, then returns [`Error::Cancelled`].
     fn restore(&mut self, ctx: &Invocation, arg: Option<&str>) -> Result<(), Error> {
         let result = self.restore_branches(ctx, arg);
         host::refresh_view(VIEW);
@@ -153,13 +165,16 @@ impl BranchCleaner {
         let git = Git::new(&project, &plan.root);
         let task = host::begin_task(RESTORING_TASK, false);
         let total = plan.branches.len() as u32;
-        let (mut restored, mut failed) = (Vec::new(), Vec::new());
+        let (mut restored, mut failed, mut cancelled) = (Vec::new(), Vec::new(), false);
         for (i, (name, sha)) in plan.branches.iter().enumerate() {
             task.report(i as u32, Some(total), Some(name));
             match git.run(&["branch", name, sha]) {
                 Ok(out) if refs::succeeded(&out) => restored.push(name.clone()),
                 Ok(out) => failed.push((name.clone(), refs::failure_message(&out))),
-                Err(Error::Cancelled) => return Err(Error::Cancelled),
+                Err(Error::Cancelled) => {
+                    cancelled = true;
+                    break;
+                }
                 Err(e) => failed.push((name.clone(), e.to_string())),
             }
         }
@@ -174,7 +189,7 @@ impl BranchCleaner {
         if self.session.as_ref().is_some_and(|s| s.root == plan.root) {
             self.load(&project, plan.root)?;
         }
-        Ok(())
+        if cancelled { Err(Error::Cancelled) } else { Ok(()) }
     }
 }
 
@@ -246,6 +261,22 @@ mod tests {
         let host = MockHost::install();
         let view = BranchCleaner::default().render(VIEW, None, &host.invocation()).unwrap();
         assert_eq!(view.body, Body::Message(EMPTY_HINT.into()));
+    }
+
+    #[test]
+    fn reloads_after_deleting_even_when_the_report_failed() {
+        let host = MockHost::install().with_capabilities(&["project.read", "process:git"]);
+        host.set_project_root(Some("/repo"));
+        host.on_process("git", |args, _| {
+            let stdout = if args.last().is_some_and(|a| a == "version") { "git version 2.54.0\n" } else { "" };
+            Ok(openidea_plugin::ProcessOutput { status: Some(0), stdout: stdout.into(), stderr: String::new() })
+        });
+        let project = host.invocation().project().unwrap();
+        let mut plugin = BranchCleaner::default();
+        let failed = Err(Error::Failed("notify".into()));
+
+        assert_eq!(plugin.reload_after_delete(&project, "/repo".into(), failed.clone()), failed);
+        assert!(plugin.session.is_some(), "the list was reloaded");
     }
 
     #[test]
