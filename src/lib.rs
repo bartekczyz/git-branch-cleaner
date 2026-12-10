@@ -11,7 +11,7 @@ pub mod ui;
 use crate::git::{Git, LoadError};
 use crate::messages::*;
 use crate::model::{Session, checked_names, parse_row_key, select_repository, set_checked, toggle_all};
-use crate::report::{RestorePlan, Summary, encode_restore, run_batch, summarize};
+use crate::report::{RestorePlan, Summary, decode_restore, encode_restore, run_batch, summarize, summarize_restore};
 use openidea_plugin::views::{View, ViewEvent, Viewport, Views};
 use openidea_plugin::{
     Error, Invocation, NotificationAction, NotificationLevel, Plugin, Project, host, register_plugin,
@@ -28,10 +28,10 @@ pub struct BranchCleaner {
 }
 
 impl Plugin for BranchCleaner {
-    fn run_command(&mut self, id: &str, ctx: &Invocation, _arg: Option<&str>) -> Result<Option<String>, Error> {
+    fn run_command(&mut self, id: &str, ctx: &Invocation, arg: Option<&str>) -> Result<Option<String>, Error> {
         match id {
             COMMAND_DELETE_OLD_BRANCHES => self.open(ctx).map(|()| None),
-            COMMAND_RESTORE_BRANCHES => Err("not implemented yet".into()),
+            COMMAND_RESTORE_BRANCHES => self.restore(ctx, arg).map(|()| None),
             _ => Err(format!("unknown command {id}").into()),
         }
     }
@@ -137,6 +137,44 @@ impl BranchCleaner {
         drop(task);
         notify_deleted(&summarize(&outcomes, not_processed), &root)?;
         self.load(&project, root)
+    }
+
+    /// The Restore action: re-creates deleted branches at their old tips.
+    /// Always refreshes the view, whatever happened.
+    fn restore(&mut self, ctx: &Invocation, arg: Option<&str>) -> Result<(), Error> {
+        let result = self.restore_branches(ctx, arg);
+        host::refresh_view(VIEW);
+        result
+    }
+
+    fn restore_branches(&mut self, ctx: &Invocation, arg: Option<&str>) -> Result<(), Error> {
+        let plan = decode_restore(arg.unwrap_or_default()).map_err(Error::Invalid)?;
+        let project = window_project(ctx)?;
+        let git = Git::new(&project, &plan.root);
+        let task = host::begin_task(RESTORING_TASK, false);
+        let total = plan.branches.len() as u32;
+        let (mut restored, mut failed) = (Vec::new(), Vec::new());
+        for (i, (name, sha)) in plan.branches.iter().enumerate() {
+            task.report(i as u32, Some(total), Some(name));
+            match git.run(&["branch", name, sha]) {
+                Ok(out) if refs::succeeded(&out) => restored.push(name.clone()),
+                Ok(out) => failed.push((name.clone(), refs::failure_message(&out))),
+                Err(Error::Cancelled) => return Err(Error::Cancelled),
+                Err(e) => failed.push((name.clone(), e.to_string())),
+            }
+        }
+        drop(task);
+        let Summary { info, error, .. } = summarize_restore(&restored, &failed);
+        if let Some(body) = info {
+            host::notify(NotificationLevel::Info, RESTORED_TITLE, &body);
+        }
+        if let Some(body) = error {
+            host::notify(NotificationLevel::Error, RESTORE_FAILED_TITLE, &body);
+        }
+        if self.session.as_ref().is_some_and(|s| s.root == plan.root) {
+            self.load(&project, plan.root)?;
+        }
+        Ok(())
     }
 }
 
