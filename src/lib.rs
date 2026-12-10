@@ -1,27 +1,34 @@
 //! Git Branch Cleaner: deletes local branches whose upstream is missing or gone.
 //! Host glue lives here and in `git`; `refs`, `model`, `report` and `ui` are pure.
 
+pub mod git;
 pub mod messages;
 pub mod model;
 pub mod refs;
 pub mod report;
 pub mod ui;
 
-use crate::messages::EMPTY_HINT;
-use openidea_plugin::views::{View, Viewport, Views};
-use openidea_plugin::{Error, Invocation, Plugin, register_plugin};
+use crate::git::{Git, LoadError};
+use crate::messages::*;
+use crate::model::{Session, parse_row_key, select_repository, set_checked, toggle_all};
+use openidea_plugin::views::{View, ViewEvent, Viewport, Views};
+use openidea_plugin::{Error, Invocation, NotificationLevel, Plugin, Project, host, register_plugin};
 
 pub const VIEW: &str = "branches";
 pub const COMMAND_DELETE_OLD_BRANCHES: &str = "delete-old-branches";
 pub const COMMAND_RESTORE_BRANCHES: &str = "restore-branches";
 
 #[derive(Default)]
-pub struct BranchCleaner {}
+pub struct BranchCleaner {
+    /// The loaded list; lost when the instance is reclaimed (the view then shows a hint).
+    session: Option<Session>,
+}
 
 impl Plugin for BranchCleaner {
-    fn run_command(&mut self, id: &str, _ctx: &Invocation, _arg: Option<&str>) -> Result<Option<String>, Error> {
+    fn run_command(&mut self, id: &str, ctx: &Invocation, _arg: Option<&str>) -> Result<Option<String>, Error> {
         match id {
-            COMMAND_DELETE_OLD_BRANCHES | COMMAND_RESTORE_BRANCHES => Err("not implemented yet".into()),
+            COMMAND_DELETE_OLD_BRANCHES => self.open(ctx).map(|()| None),
+            COMMAND_RESTORE_BRANCHES => Err("not implemented yet".into()),
             _ => Err(format!("unknown command {id}").into()),
         }
     }
@@ -32,8 +39,113 @@ impl Views for BranchCleaner {
         if view != VIEW {
             return Err(Error::NotFound(view.into()));
         }
-        Ok(View::message(EMPTY_HINT))
+        Ok(ui::render(self.session.as_ref()))
     }
+
+    fn handle(&mut self, view: &str, event: ViewEvent, ctx: &Invocation) -> Result<(), Error> {
+        if view != VIEW {
+            return Err(Error::NotFound(view.into()));
+        }
+        let result = match event {
+            ViewEvent::Field(key, value) => {
+                if let (Some(session), Some(index)) = (self.session.as_mut(), parse_row_key(&key)) {
+                    set_checked(&mut session.rows, index, value == "true");
+                }
+                Ok(())
+            }
+            ViewEvent::Button(id) if id == ui::BUTTON_TOGGLE_ALL => {
+                if let Some(session) = self.session.as_mut() {
+                    toggle_all(&mut session.rows);
+                }
+                Ok(())
+            }
+            ViewEvent::Button(id) if id == ui::BUTTON_REFRESH => self.refresh(ctx),
+            _ => Ok(()),
+        };
+        host::refresh_view(VIEW);
+        result
+    }
+}
+
+impl BranchCleaner {
+    /// "Delete Old Branches...": load the list of the repository in context and show it.
+    /// Always refreshes the view, whatever happened (a failed load clears the list).
+    fn open(&mut self, ctx: &Invocation) -> Result<(), Error> {
+        let result = self.list_and_reveal(ctx);
+        host::refresh_view(VIEW);
+        result
+    }
+
+    fn list_and_reveal(&mut self, ctx: &Invocation) -> Result<(), Error> {
+        let Some((project, root)) = resolve(ctx)? else { return report_no_repository() };
+        self.load(&project, root)?;
+        if self.session.is_some() {
+            host::reveal_view(VIEW)?;
+        }
+        Ok(())
+    }
+
+    /// Reloads the shown repository, or the one in context when nothing is shown.
+    fn refresh(&mut self, ctx: &Invocation) -> Result<(), Error> {
+        let target = match &self.session {
+            Some(session) => Some((window_project(ctx)?, session.root.clone())),
+            None => resolve(ctx)?,
+        };
+        let Some((project, root)) = target else { return report_no_repository() };
+        self.load(&project, root)
+    }
+
+    /// Loads the list in a task; on failure notifies and forgets the old list.
+    fn load(&mut self, project: &Project, root: String) -> Result<(), Error> {
+        let task = host::begin_task(LOADING_TASK, true);
+        let result = git::load(&Git::new(project, &root), &task);
+        drop(task);
+        match result {
+            Ok(rows) => {
+                self.session = Some(Session { root, rows });
+                Ok(())
+            }
+            Err(e) => {
+                self.session = None;
+                report_load_error(e)
+            }
+        }
+    }
+}
+
+/// The window's project and the repository to clean, `None` when there is none.
+fn resolve(ctx: &Invocation) -> Result<Option<(Project, String)>, Error> {
+    let Some(project) = ctx.project() else { return Ok(None) };
+    let roots = match ctx.git_action_context() {
+        Some(git) if !git.repositories.is_empty() => git.repositories,
+        _ => project.vcs_roots()?,
+    };
+    let context_path = ctx.selected_paths().into_iter().next().or_else(|| ctx.editor().map(|e| e.path()));
+    let root = select_repository(&roots, context_path.as_deref(), &project.root()?);
+    Ok(root.map(|root| (project, root)))
+}
+
+/// The project of the invoking window, required by actions on a known repository.
+fn window_project(ctx: &Invocation) -> Result<Project, Error> {
+    ctx.project().ok_or_else(|| Error::Invalid("no project in this window".into()))
+}
+
+/// Notifies that no repository is in context; not an error for the caller.
+fn report_no_repository() -> Result<(), Error> {
+    host::notify(NotificationLevel::Error, LIST_FAILED_TITLE, NO_REPOSITORY_BODY);
+    Ok(())
+}
+
+/// Notifies about a load failure; host errors are returned instead.
+fn report_load_error(e: LoadError) -> Result<(), Error> {
+    let (title, body) = match e {
+        LoadError::GitMissing(detail) => (GIT_MISSING_TITLE, format!("{GIT_MISSING_BODY}\n{detail}")),
+        LoadError::GitUnsupported => (GIT_MISSING_TITLE, GIT_UNSUPPORTED_BODY.to_owned()),
+        LoadError::Failed(message) => (LIST_FAILED_TITLE, message),
+        LoadError::Host(e) => return Err(e),
+    };
+    host::notify(NotificationLevel::Error, title, &body);
+    Ok(())
 }
 
 register_plugin!(BranchCleaner, views);

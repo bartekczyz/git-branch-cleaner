@@ -1,0 +1,237 @@
+//! Listing branches: the command, the view and its selection (MockHost).
+
+mod common;
+
+use common::*;
+use git_branch_cleaner::{BranchCleaner, COMMAND_DELETE_OLD_BRANCHES, VIEW};
+use openidea_plugin::mock::{MockHost, Notification};
+use openidea_plugin::views::{Button, ViewEvent, Views};
+use openidea_plugin::{Error, GitActionContext, NotificationLevel, Plugin, RepositoryInfo};
+
+fn open(plugin: &mut BranchCleaner, host: &MockHost) -> Result<Option<String>, Error> {
+    plugin.run_command(COMMAND_DELETE_OLD_BRANCHES, &host.invocation(), None)
+}
+
+fn error(title: &str, body: &str) -> Notification {
+    Notification { level: NotificationLevel::Error, title: title.into(), body: body.into() }
+}
+
+#[test]
+fn lists_candidates_sorted_with_merged_ones_checked() {
+    let (host, _git) = install(sample());
+    let mut plugin = BranchCleaner::default();
+
+    assert_eq!(open(&mut plugin, &host), Ok(None));
+
+    assert_eq!(rows(&mut plugin, &host), Ok(vec![row("alpha", false), row("gone", true), row("zeta", true)]));
+    assert_eq!(host.revealed_views(), vec![VIEW]);
+    assert_eq!(host.refreshed_views(), vec![VIEW]);
+    assert_eq!(host.tasks()[0].title, "Loading branch info...");
+    assert!(host.tasks()[0].ended);
+    assert!(host.notifications().is_empty());
+    let calls = git_calls(&host);
+    assert_eq!(calls[0], vec!["version"]);
+    assert_eq!(
+        calls[1],
+        vec![
+            "for-each-ref",
+            "--format=%(refname)%09%(HEAD)%09%(upstream)%09%(upstream:track)%09%(worktreepath)",
+            "refs/heads"
+        ]
+    );
+    assert_eq!(calls[2], vec!["for-each-ref", "--no-merged=HEAD", "--format=%(refname)", "refs/heads"]);
+    assert_eq!(calls.len(), 3);
+    assert!(host.process_runs().iter().all(|r| r.program == "git" && r.cwd.as_deref() == Some(ROOT)));
+}
+
+#[test]
+fn view_status_and_toolbar_reflect_the_selection() {
+    let (host, _git) = install(sample());
+    let mut plugin = BranchCleaner::default();
+    open(&mut plugin, &host).unwrap();
+
+    let view = plugin.render(VIEW, None, &host.invocation()).unwrap();
+    assert_eq!(view.status.as_deref(), Some("2 of 3 selected · /repo"));
+    assert_eq!(view.toolbar[1], Button::new("toggle-all", "Select all"));
+    assert_eq!(view.toolbar[2], Button::new("delete", "Delete selected"));
+}
+
+#[test]
+fn no_candidates_shows_a_message_and_skips_the_merge_check() {
+    let (host, _git) = install(FakeGit {
+        branches: vec![branch("main").head(), branch("tracked").upstream("refs/remotes/origin/tracked", "")],
+        ..FakeGit::default()
+    });
+    let mut plugin = BranchCleaner::default();
+    open(&mut plugin, &host).unwrap();
+
+    assert_eq!(rows(&mut plugin, &host), Err("No local branches without a tracked branch.".into()));
+    assert_eq!(host.revealed_views(), vec![VIEW]);
+    assert_eq!(git_calls(&host).len(), 2);
+}
+
+#[test]
+fn checkbox_and_select_all_events_update_the_rows() {
+    let (host, _git) = install(sample());
+    let mut plugin = BranchCleaner::default();
+    open(&mut plugin, &host).unwrap();
+    let ctx = host.invocation();
+
+    plugin.handle(VIEW, ViewEvent::Field("row:0".into(), "true".into()), &ctx).unwrap();
+    assert_eq!(rows(&mut plugin, &host), Ok(vec![row("alpha", true), row("gone", true), row("zeta", true)]));
+    let view = plugin.render(VIEW, None, &ctx).unwrap();
+    assert_eq!(view.toolbar[1], Button::new("toggle-all", "Select none"));
+
+    plugin.handle(VIEW, ViewEvent::Button("toggle-all".into()), &ctx).unwrap();
+    assert_eq!(rows(&mut plugin, &host), Ok(vec![row("alpha", false), row("gone", false), row("zeta", false)]));
+    let view = plugin.render(VIEW, None, &ctx).unwrap();
+    assert_eq!(view.toolbar[2], Button::new("delete", "Delete selected").enabled(false));
+
+    plugin.handle(VIEW, ViewEvent::Button("toggle-all".into()), &ctx).unwrap();
+    assert_eq!(rows(&mut plugin, &host), Ok(vec![row("alpha", true), row("gone", true), row("zeta", true)]));
+
+    plugin.handle(VIEW, ViewEvent::Field("row:9".into(), "true".into()), &ctx).unwrap();
+    plugin.handle(VIEW, ViewEvent::Field("header".into(), "x".into()), &ctx).unwrap();
+    assert_eq!(host.refreshed_views().len(), 6, "open + one per event");
+}
+
+#[test]
+fn refresh_reloads_the_shown_repository() {
+    let (host, git) = install(sample());
+    let mut plugin = BranchCleaner::default();
+    open(&mut plugin, &host).unwrap();
+
+    git.borrow_mut().branches.push(branch("beta"));
+    plugin.handle(VIEW, ViewEvent::Button("refresh".into()), &host.invocation()).unwrap();
+
+    assert_eq!(
+        rows(&mut plugin, &host),
+        Ok(vec![row("alpha", false), row("beta", true), row("gone", true), row("zeta", true)])
+    );
+}
+
+#[test]
+fn shows_a_hint_before_anything_is_loaded() {
+    let (host, _git) = install(sample());
+    let mut plugin = BranchCleaner::default();
+    assert_eq!(
+        rows(&mut plugin, &host),
+        Err("Run \"Delete Old Branches...\" from the Git branches popup or the Tools menu to list branches.".into())
+    );
+    assert!(host.process_runs().is_empty());
+}
+
+#[test]
+fn missing_git_is_reported() {
+    let host = MockHost::install().with_capabilities(&["project.read", "vcs.read", "process:git"]);
+    host.set_project_root(Some(ROOT));
+    host.set_vcs_repositories(vec![RepositoryInfo { root: ROOT.into(), ..Default::default() }]);
+    host.on_process("git", |_, _| Err(Error::Failed("No such file or directory".into())));
+    let mut plugin = BranchCleaner::default();
+
+    assert_eq!(open(&mut plugin, &host), Ok(None));
+
+    assert_eq!(
+        host.notifications(),
+        vec![error("Cannot Find Git", "Cannot find git executable.\nNo such file or directory")]
+    );
+    assert!(host.revealed_views().is_empty());
+}
+
+#[test]
+fn old_git_is_not_supported() {
+    let (host, _git) = install(FakeGit { version: "git version 2.22.5\n".into(), ..sample() });
+    let mut plugin = BranchCleaner::default();
+    open(&mut plugin, &host).unwrap();
+
+    assert_eq!(
+        host.notifications(),
+        vec![error("Cannot Find Git", "Your version of git is not supported. Git 2.23 or newer is required.")]
+    );
+    assert_eq!(git_calls(&host).len(), 1);
+}
+
+#[test]
+fn no_repository_is_reported_without_running_git() {
+    let (host, _git) = install(sample());
+    host.set_vcs_repositories(vec![]);
+    let mut plugin = BranchCleaner::default();
+
+    assert_eq!(open(&mut plugin, &host), Ok(None));
+
+    assert_eq!(host.notifications(), vec![error("Cannot List Branches", "Can't find git repository")]);
+    assert!(host.process_runs().is_empty());
+    assert!(host.revealed_views().is_empty());
+}
+
+#[test]
+fn a_failing_merge_check_fails_closed() {
+    let (host, _git) =
+        install(FakeGit { unmerged_error: Some("fatal: malformed object name HEAD".into()), ..sample() });
+    let mut plugin = BranchCleaner::default();
+    open(&mut plugin, &host).unwrap();
+
+    assert_eq!(host.notifications(), vec![error("Cannot List Branches", "fatal: malformed object name HEAD")]);
+    assert!(host.revealed_views().is_empty());
+    assert!(rows(&mut plugin, &host).is_err(), "nothing listed, nothing pre-checked");
+}
+
+#[test]
+fn a_denied_git_grant_is_returned() {
+    let (host, _git) = install(sample());
+    let host = host.with_capabilities(&["project.read", "vcs.read"]);
+    let mut plugin = BranchCleaner::default();
+
+    assert_eq!(open(&mut plugin, &host), Err(Error::Denied("process:git".into())));
+    assert!(host.notifications().is_empty());
+}
+
+#[test]
+fn the_git_menu_chooses_among_several_repositories() {
+    let (host, _git) = install(sample());
+    let host = host.with_git_action_context(GitActionContext { repositories: vec![ROOT.into()], branch: None });
+    host.set_project_root(Some("/"));
+    host.set_vcs_repositories(vec![
+        RepositoryInfo { root: ROOT.into(), ..Default::default() },
+        RepositoryInfo { root: "/other".into(), ..Default::default() },
+    ]);
+    let mut plugin = BranchCleaner::default();
+    open(&mut plugin, &host).unwrap();
+
+    assert_eq!(rows(&mut plugin, &host).unwrap().len(), 3);
+}
+
+#[test]
+fn refresh_without_a_list_loads_the_repository_in_context() {
+    let (host, _git) = install(sample());
+    let mut plugin = BranchCleaner::default();
+
+    plugin.handle(VIEW, ViewEvent::Button("refresh".into()), &host.invocation()).unwrap();
+
+    assert_eq!(rows(&mut plugin, &host).unwrap().len(), 3);
+    assert!(host.revealed_views().is_empty(), "the view is already showing");
+}
+
+#[test]
+fn no_repository_still_refreshes_the_view() {
+    let (host, _git) = install(sample());
+    host.set_vcs_repositories(vec![]);
+    let mut plugin = BranchCleaner::default();
+
+    open(&mut plugin, &host).unwrap();
+
+    assert_eq!(host.refreshed_views(), vec![VIEW]);
+}
+
+#[test]
+fn a_host_error_clears_the_shown_list_and_refreshes_the_view() {
+    let (host, _git) = install(sample());
+    let mut plugin = BranchCleaner::default();
+    open(&mut plugin, &host).unwrap();
+    let host = host.with_capabilities(&["project.read", "vcs.read"]);
+
+    assert_eq!(open(&mut plugin, &host), Err(Error::Denied("process:git".into())));
+
+    assert_eq!(host.refreshed_views(), vec![VIEW, VIEW]);
+    assert!(rows(&mut plugin, &host).is_err(), "the stale list is gone");
+}
