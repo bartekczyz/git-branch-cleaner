@@ -49,9 +49,18 @@ pub struct LocalBranch {
 }
 
 impl LocalBranch {
-    /// Offered for deletion: no upstream or a gone one, and not checked out anywhere.
-    pub fn is_candidate(&self) -> bool {
-        !self.is_head && self.worktree.is_empty() && (self.upstream.is_empty() || self.track == "[gone]")
+    /// Offered for deletion: no upstream or a gone one, and not checked out anywhere
+    /// but in a worktree whose folder is gone (one of the `prunable` worktree paths).
+    pub fn is_candidate(&self, prunable: &BTreeSet<String>) -> bool {
+        !self.is_head
+            && (self.worktree.is_empty() || prunable.contains(&self.worktree))
+            && (self.upstream.is_empty() || self.track == "[gone]")
+    }
+
+    /// Checked out in a worktree whose folder is gone: `git branch -d` refuses it until
+    /// `git worktree prune`.
+    pub fn has_stale_worktree(&self, prunable: &BTreeSet<String>) -> bool {
+        !self.worktree.is_empty() && prunable.contains(&self.worktree)
     }
 }
 
@@ -77,10 +86,31 @@ pub fn parse_branches(stdout: &str) -> Result<Vec<LocalBranch>, String> {
 }
 
 /// Names of the candidates, sorted (byte order, as git sorts refnames).
-pub fn candidate_names(branches: &[LocalBranch]) -> Vec<String> {
-    let mut names: Vec<String> = branches.iter().filter(|b| b.is_candidate()).map(|b| b.name.clone()).collect();
+pub fn candidate_names(branches: &[LocalBranch], prunable: &BTreeSet<String>) -> Vec<String> {
+    let mut names: Vec<String> = branches.iter().filter(|b| b.is_candidate(prunable)).map(|b| b.name.clone()).collect();
     names.sort();
     names
+}
+
+/// Paths of the worktrees `git worktree list --porcelain` marks `prunable` (their folder
+/// is gone). The output is blocks separated by blank lines: `worktree <path>`, `HEAD`,
+/// `branch <ref>` or `detached`, and optional `bare`, `locked [reason]`, `prunable [reason]`.
+/// A locked worktree is never prunable.
+pub fn parse_prunable_worktrees(stdout: &str) -> BTreeSet<String> {
+    let mut prunable = BTreeSet::new();
+    let mut path: Option<&str> = None;
+    for line in stdout.lines() {
+        if line.is_empty() {
+            path = None;
+        } else if let Some(p) = line.strip_prefix("worktree ") {
+            path = Some(p);
+        } else if (line == "prunable" || line.starts_with("prunable "))
+            && let Some(p) = path
+        {
+            prunable.insert(p.to_owned());
+        }
+    }
+    prunable
 }
 
 /// Parses a [`REFNAME_FORMAT`] listing into short branch names.
@@ -215,16 +245,35 @@ mod tests {
         }
     }
 
+    fn set(items: &[&str]) -> BTreeSet<String> {
+        items.iter().map(|s| (*s).to_owned()).collect()
+    }
+
     #[test]
     fn classifies_candidates() {
-        assert!(branch("local", false, "", "", "").is_candidate(), "no upstream");
-        assert!(branch("gone", false, "refs/remotes/origin/gone", "[gone]", "").is_candidate(), "upstream gone");
-        assert!(!branch("live", false, "refs/remotes/origin/live", "", "").is_candidate(), "live upstream");
-        assert!(!branch("ahead", false, "refs/remotes/origin/ahead", "[ahead 2]", "").is_candidate());
-        assert!(!branch("current", true, "", "", "/repo").is_candidate(), "current branch");
-        assert!(!branch("current", true, "", "", "").is_candidate(), "HEAD marker alone excludes");
-        assert!(!branch("other-wt", false, "", "", "/repo-wt").is_candidate(), "checked out in another worktree");
-        assert!(!branch("gone-wt", false, "refs/remotes/o/g", "[gone]", "/wt").is_candidate());
+        let none = BTreeSet::new();
+        assert!(branch("local", false, "", "", "").is_candidate(&none), "no upstream");
+        assert!(branch("gone", false, "refs/remotes/origin/gone", "[gone]", "").is_candidate(&none), "upstream gone");
+        assert!(!branch("live", false, "refs/remotes/origin/live", "", "").is_candidate(&none), "live upstream");
+        assert!(!branch("ahead", false, "refs/remotes/origin/ahead", "[ahead 2]", "").is_candidate(&none));
+        assert!(!branch("current", true, "", "", "/repo").is_candidate(&none), "current branch");
+        assert!(!branch("current", true, "", "", "").is_candidate(&none), "HEAD marker alone excludes");
+        assert!(!branch("other-wt", false, "", "", "/repo-wt").is_candidate(&none), "checked out in another worktree");
+        assert!(!branch("gone-wt", false, "refs/remotes/o/g", "[gone]", "/wt").is_candidate(&none));
+    }
+
+    #[test]
+    fn branches_of_prunable_worktrees_are_candidates() {
+        let prunable = set(&["/gone-wt"]);
+        let stale = branch("stale", false, "refs/remotes/o/s", "[gone]", "/gone-wt");
+        assert!(stale.is_candidate(&prunable));
+        assert!(stale.has_stale_worktree(&prunable));
+        let live = branch("live-wt", false, "", "", "/live-wt");
+        assert!(!live.is_candidate(&prunable), "its worktree is still there");
+        assert!(!live.has_stale_worktree(&prunable));
+        assert!(!branch("tracked", false, "refs/remotes/o/t", "", "/gone-wt").is_candidate(&prunable), "live upstream");
+        assert!(!branch("current", true, "", "", "/gone-wt").is_candidate(&prunable));
+        assert!(!branch("local", false, "", "", "").has_stale_worktree(&prunable));
     }
 
     #[test]
@@ -235,8 +284,47 @@ mod tests {
             branch("Alpha", false, "", "", ""),
             branch("alpha", false, "", "", ""),
             branch("tracked", false, "refs/remotes/origin/tracked", "", ""),
+            branch("stale", false, "", "", "/gone-wt"),
         ];
-        assert_eq!(candidate_names(&branches), vec!["Alpha", "alpha", "zeta"]);
+        assert_eq!(candidate_names(&branches, &BTreeSet::new()), vec!["Alpha", "alpha", "zeta"]);
+        assert_eq!(candidate_names(&branches, &set(&["/gone-wt"])), vec!["Alpha", "alpha", "stale", "zeta"]);
+    }
+
+    #[test]
+    fn parses_prunable_worktrees() {
+        // `git worktree list --porcelain` as git prints it: the main worktree, a missing one
+        // (prunable), a missing but locked one (not prunable), a detached one and a
+        // prunable one without a reason.
+        let porcelain = "worktree /work/repo\n\
+                         HEAD 87cf3bd484ee9d674974be2630ce26ca55dbc8fe\n\
+                         branch refs/heads/main\n\
+                         \n\
+                         worktree /old/repo-244\n\
+                         HEAD a0ee202b0fc2af25d8ed9a5f19a95944fb7a930c\n\
+                         branch refs/heads/feat/248-spartan\n\
+                         prunable gitdir file points to non-existent location\n\
+                         \n\
+                         worktree /usb/repo-locked\n\
+                         HEAD 03954424abcc6b3b504f708d844e07c09cab7ce1\n\
+                         branch refs/heads/on-usb\n\
+                         locked on a usb stick\n\
+                         \n\
+                         worktree /tmp/detached\n\
+                         HEAD 03954424abcc6b3b504f708d844e07c09cab7ce1\n\
+                         detached\n\
+                         prunable\n\
+                         \n\
+                         worktree /old/with space\n\
+                         HEAD 03954424abcc6b3b504f708d844e07c09cab7ce1\n\
+                         branch refs/heads/x\n\
+                         prunable gitdir file points to non-existent location\n\
+                         \n";
+        assert_eq!(parse_prunable_worktrees(porcelain), set(&["/old/repo-244", "/old/with space", "/tmp/detached"]));
+        assert!(parse_prunable_worktrees("").is_empty());
+        let crlf = "worktree /a\r\nHEAD 0\r\nbranch refs/heads/a\r\nprunable\r\n";
+        assert_eq!(parse_prunable_worktrees(crlf), set(&["/a"]), "no trailing blank line, CRLF");
+        assert!(parse_prunable_worktrees("prunable stray\n").is_empty(), "no worktree line");
+        assert!(parse_prunable_worktrees("worktree /b\nbranch refs/heads/prunable\n").is_empty());
     }
 
     #[test]

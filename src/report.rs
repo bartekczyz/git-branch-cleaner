@@ -40,6 +40,16 @@ pub struct Summary {
     pub restore: Vec<(String, String)>,
 }
 
+impl Summary {
+    /// Puts `line` first in the Error notification.
+    pub fn prepend_error(&mut self, line: String) {
+        self.error = Some(match self.error.take() {
+            Some(rest) => format!("{line}\n{rest}"),
+            None => line,
+        });
+    }
+}
+
 /// What the Restore action carries: the repository and the deleted tips.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RestorePlan {
@@ -241,6 +251,15 @@ mod tests {
         );
         assert_eq!(summary.error.as_deref(), Some("d: error: boom"));
         assert_eq!(summary.restore, vec![("a".to_owned(), SHA.to_owned()), ("b".to_owned(), SHA.to_owned())]);
+    }
+
+    #[test]
+    fn prepends_an_error_line() {
+        let mut summary = Summary::default();
+        summary.prepend_error("first".into());
+        assert_eq!(summary.error.as_deref(), Some("first"));
+        summary.prepend_error("zeroth".into());
+        assert_eq!(summary.error.as_deref(), Some("zeroth\nfirst"));
     }
 
     #[test]

@@ -2,8 +2,10 @@
 //! throw-away repository. Skipped when git is not installed.
 
 use git_branch_cleaner::refs::{
-    BRANCH_FORMAT, REFNAME_FORMAT, candidate_names, parse_branches, parse_patch_id, parse_patch_ids, parse_ref_names,
+    BRANCH_FORMAT, REFNAME_FORMAT, candidate_names, parse_branches, parse_patch_id, parse_patch_ids,
+    parse_prunable_worktrees, parse_ref_names,
 };
+use std::collections::BTreeSet;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
@@ -121,7 +123,7 @@ fn formats_and_parsing_match_real_git() {
     assert_eq!((gone.upstream.as_str(), gone.track.as_str()), ("refs/remotes/origin/gone", "[gone]"));
     let live = branches.iter().find(|b| b.name == "live").unwrap();
     assert_eq!((live.upstream.as_str(), live.track.as_str()), ("refs/remotes/origin/live", ""));
-    assert_eq!(candidate_names(&branches), vec!["gone", "local", "unmerged"]);
+    assert_eq!(candidate_names(&branches, &BTreeSet::new()), vec!["gone", "local", "unmerged"]);
 
     let unmerged = parse_ref_names(&ok(&repo, &["for-each-ref", "--no-merged=HEAD", REFNAME_FORMAT, "refs/heads"]));
     assert_eq!(unmerged.unwrap().into_iter().collect::<Vec<_>>(), vec!["unmerged"]);
@@ -205,6 +207,39 @@ fn squash_merges_are_detected_with_real_git() {
     // What deleting relies on: `-d` refuses a squash-merged branch, `-D` deletes it.
     assert_eq!(git(&repo, &["branch", "-d", "squashed"]).status.code(), Some(1));
     assert!(git(&repo, &["branch", "-D", "squashed"]).status.success());
+
+    std::fs::remove_dir_all(&base).ok();
+}
+
+#[test]
+fn branches_of_missing_worktrees_with_real_git() {
+    if git_missing() {
+        return;
+    }
+    let base = scratch();
+    let repo = base.join("repo");
+    ok(&repo, &["init", "-q", "-b", "main"]);
+    ok(&repo, &["commit", "-q", "--allow-empty", "-m", "first"]);
+    for name in ["stale", "live", "locked"] {
+        ok(&repo, &["branch", name]);
+        ok(&repo, &["worktree", "add", "-q", base.join(name).to_str().unwrap(), name]);
+    }
+    ok(&repo, &["worktree", "lock", "--reason", "on a usb stick", base.join("locked").to_str().unwrap()]);
+    std::fs::remove_dir_all(base.join("stale")).unwrap();
+    std::fs::remove_dir_all(base.join("locked")).unwrap();
+
+    let prunable = parse_prunable_worktrees(&ok(&repo, &["worktree", "list", "--porcelain"]));
+    let branches = parse_branches(&ok(&repo, &["for-each-ref", BRANCH_FORMAT, "refs/heads"])).unwrap();
+    let stale = branches.iter().find(|b| b.name == "stale").unwrap();
+    assert_eq!(prunable.len(), 1, "{prunable:?}");
+    assert!(stale.has_stale_worktree(&prunable), "{stale:?} vs {prunable:?}");
+    assert_eq!(candidate_names(&branches, &prunable), vec!["stale"], "locked and live worktrees stay hidden");
+
+    // What deleting relies on: `-d` refuses until `git worktree prune`.
+    assert_eq!(git(&repo, &["branch", "-d", "stale"]).status.code(), Some(1));
+    ok(&repo, &["worktree", "prune"]);
+    ok(&repo, &["branch", "-d", "stale"]);
+    assert_eq!(git(&repo, &["branch", "-d", "locked"]).status.code(), Some(1), "a locked worktree is kept");
 
     std::fs::remove_dir_all(&base).ok();
 }

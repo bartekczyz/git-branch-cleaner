@@ -81,7 +81,9 @@ pub fn load(git: &Git, task: &Task) -> Result<Vec<BranchRow>, LoadError> {
         return Err(LoadError::Failed(failure_message(&listing)));
     }
     let branches = refs::parse_branches(&listing.stdout).map_err(LoadError::Failed)?;
-    let names = refs::candidate_names(&branches);
+    let prunable = prunable_worktrees(git, &branches)?;
+    let names = refs::candidate_names(&branches, &prunable);
+    let stale = branches.iter().filter(|b| b.has_stale_worktree(&prunable)).map(|b| b.name.clone()).collect();
     if names.is_empty() {
         return Ok(Vec::new());
     }
@@ -102,7 +104,27 @@ pub fn load(git: &Git, task: &Task) -> Result<Vec<BranchRow>, LoadError> {
             squashed.insert((*name).clone());
         }
     }
-    Ok(build_rows(names, &unmerged, &squashed))
+    Ok(build_rows(names, &unmerged, &squashed, &stale))
+}
+
+/// Paths of the worktrees whose folder is gone, when a branch is checked out in a
+/// worktree other than this one. Empty when git cannot tell (those stay hidden).
+fn prunable_worktrees(git: &Git, branches: &[refs::LocalBranch]) -> Result<BTreeSet<String>, Error> {
+    if !branches.iter().any(|b| !b.is_head && !b.worktree.is_empty()) {
+        return Ok(BTreeSet::new());
+    }
+    let list = git.output(&["worktree", "list", "--porcelain"], None)?;
+    Ok(list.as_deref().map(refs::parse_prunable_worktrees).unwrap_or_default())
+}
+
+/// `git worktree prune`: forgets worktrees whose folder is gone, so their branches can
+/// be deleted. `Err` is what to tell the user.
+pub fn prune_worktrees(git: &Git) -> Result<(), String> {
+    match git.run(&["worktree", "prune"]) {
+        Ok(out) if succeeded(&out) => Ok(()),
+        Ok(out) => Err(failure_message(&out)),
+        Err(e) => Err(e.to_string()),
+    }
 }
 
 fn step(task: &Task, done: u32) -> Result<(), LoadError> {

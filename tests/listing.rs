@@ -39,8 +39,9 @@ fn lists_candidates_sorted_with_merged_ones_checked() {
             "refs/heads"
         ]
     );
-    assert_eq!(calls[2], vec!["for-each-ref", "--no-merged=HEAD", "--format=%(refname)", "refs/heads"]);
-    assert_eq!(calls[3..], [squash_check("alpha"), head_patch_ids()].concat()[..], "only unmerged ones are checked");
+    assert_eq!(calls[2], vec!["worktree", "list", "--porcelain"], "in-worktree is checked out elsewhere");
+    assert_eq!(calls[3], vec!["for-each-ref", "--no-merged=HEAD", "--format=%(refname)", "refs/heads"]);
+    assert_eq!(calls[4..], [squash_check("alpha"), head_patch_ids()].concat()[..], "only unmerged ones are checked");
     assert!(host.process_runs().iter().all(|r| r.program == "git" && r.cwd.as_deref() == Some(ROOT)));
 }
 
@@ -327,7 +328,7 @@ fn squash_merged_branches_are_checked() {
         ])
     );
     assert_eq!(
-        git_calls(&host)[3..],
+        git_calls(&host)[4..],
         [
             squash_check("alpha"),
             head_patch_ids(),
@@ -377,4 +378,43 @@ fn a_squash_check_host_error_leaves_the_branch_unchecked() {
         rows(&mut plugin, &host),
         Ok(vec![row("alpha", false), row("gone", true), row("squashed", false), row("zeta", true)])
     );
+}
+
+#[test]
+fn branches_of_missing_worktrees_are_listed() {
+    let mut git = sample();
+    git.branches.push(branch("stale").upstream("refs/remotes/origin/stale", "[gone]").stale_worktree("/old-wt"));
+    let (host, _git) = install(git);
+    let mut plugin = BranchCleaner::default();
+    open(&mut plugin, &host).unwrap();
+
+    assert_eq!(
+        rows(&mut plugin, &host),
+        Ok(vec![row("alpha", false), row("gone", true), row("stale", true), row("zeta", true)]),
+        "in-worktree, whose folder exists, stays hidden"
+    );
+    assert_eq!(git_calls(&host)[2], vec!["worktree", "list", "--porcelain"]);
+}
+
+#[test]
+fn without_a_worktree_list_branches_of_missing_worktrees_stay_hidden() {
+    let mut git = sample();
+    git.branches.push(branch("stale").stale_worktree("/old-wt"));
+    git.worktree_list_fails = true;
+    let (host, _git) = install(git);
+    let mut plugin = BranchCleaner::default();
+    open(&mut plugin, &host).unwrap();
+
+    assert_eq!(rows(&mut plugin, &host), Ok(vec![row("alpha", false), row("gone", true), row("zeta", true)]));
+    assert!(host.notifications().is_empty());
+}
+
+#[test]
+fn the_worktree_list_is_skipped_without_other_worktrees() {
+    let mut git = sample();
+    git.branches.retain(|b| b.name != "in-worktree");
+    let (host, _git) = install(git);
+    open(&mut BranchCleaner::default(), &host).unwrap();
+
+    assert!(git_calls(&host).iter().all(|c| c[0] != "worktree"));
 }

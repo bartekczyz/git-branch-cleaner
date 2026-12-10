@@ -45,6 +45,7 @@ mod tests {
                     name: n.into(),
                     merged: if c { Merged::Ancestor } else { Merged::No },
                     checked: c,
+                    stale_worktree: false,
                 })
                 .collect(),
         }

@@ -24,6 +24,8 @@ pub struct FakeBranch {
     pub squashed: bool,
     /// Its tree equals its merge base's (no net change).
     pub empty_diff: bool,
+    /// Its worktree folder is gone (`prunable` in `git worktree list`).
+    pub stale_worktree: bool,
     pub sha: String,
 }
 
@@ -37,6 +39,7 @@ pub fn branch(name: &str) -> FakeBranch {
         merged: true,
         squashed: false,
         empty_diff: false,
+        stale_worktree: false,
         sha: fake_sha(name),
     }
 }
@@ -75,6 +78,12 @@ impl FakeBranch {
         self.merged = false;
         self
     }
+    /// Checked out in a worktree whose folder was deleted.
+    pub fn stale_worktree(mut self, path: &str) -> Self {
+        self.worktree = path.into();
+        self.stale_worktree = true;
+        self
+    }
     pub fn squashed(mut self) -> Self {
         self.merged = false;
         self.squashed = true;
@@ -100,6 +109,10 @@ pub struct FakeGit {
     pub restore_cancelled: Option<String>,
     /// Branch whose `git diff` against its merge base fails (squash check).
     pub diff_error: Option<String>,
+    /// `git worktree list` fails.
+    pub worktree_list_fails: bool,
+    /// stderr of a failing `git worktree prune`.
+    pub prune_error: Option<String>,
 }
 
 impl Default for FakeGit {
@@ -111,6 +124,8 @@ impl Default for FakeGit {
             delete_error: None,
             restore_cancelled: None,
             diff_error: None,
+            worktree_list_fails: false,
+            prune_error: None,
         }
     }
 }
@@ -168,6 +183,9 @@ impl FakeGit {
                     return exit(1, stderr);
                 }
                 match self.find(name) {
+                    Some(b) if !b.worktree.is_empty() => {
+                        exit(1, &format!("error: cannot delete branch '{name}' used by worktree at '{}'", b.worktree))
+                    }
                     Some(b) if b.merged => self.remove(name),
                     Some(_) => exit(1, &format!("error: the branch '{name}' is not fully merged")),
                     None => exit(1, &format!("error: branch '{name}' not found")),
@@ -180,7 +198,40 @@ impl FakeGit {
                     None => exit(128, "fatal: Not a valid object name"),
                 }
             }
-            ["branch", "-D", name] => self.remove(name),
+            ["branch", "-D", name] => match self.find(name) {
+                Some(b) if !b.worktree.is_empty() => {
+                    exit(1, &format!("error: cannot delete branch '{name}' used by worktree at '{}'", b.worktree))
+                }
+                _ => self.remove(name),
+            },
+            ["worktree", "list", "--porcelain"] => {
+                if self.worktree_list_fails {
+                    return exit(129, "error: unknown option `porcelain'");
+                }
+                let mut sorted: Vec<&FakeBranch> = self.branches.iter().filter(|b| !b.worktree.is_empty()).collect();
+                sorted.sort_by_key(|b| !b.head);
+                ok(sorted
+                    .iter()
+                    .map(|b| {
+                        let prunable = if b.stale_worktree {
+                            "prunable gitdir file points to non-existent location\n"
+                        } else {
+                            ""
+                        };
+                        format!("worktree {}\nHEAD {}\nbranch refs/heads/{}\n{prunable}\n", b.worktree, b.sha, b.name)
+                    })
+                    .collect())
+            }
+            ["worktree", "prune"] => {
+                if let Some(stderr) = &self.prune_error {
+                    return exit(128, stderr);
+                }
+                for b in self.branches.iter_mut().filter(|b| b.stale_worktree) {
+                    b.worktree.clear();
+                    b.stale_worktree = false;
+                }
+                ok(String::new())
+            }
             ["merge-base", "HEAD", full] => match full.strip_prefix("refs/heads/").and_then(|n| self.find(n)) {
                 Some(_) => ok(format!("{MERGE_BASE}\n")),
                 None => exit(128, "fatal: Not a valid object name"),

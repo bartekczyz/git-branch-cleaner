@@ -11,8 +11,8 @@ pub mod ui;
 use crate::git::{Git, LoadError};
 use crate::messages::*;
 use crate::model::{
-    Session, checked_names, decode_session, encode_session, parse_row_key, select_repository, set_checked,
-    squashed_names, toggle_all,
+    Session, any_checked_stale_worktree, checked_names, decode_session, encode_session, parse_row_key,
+    select_repository, set_checked, squashed_names, toggle_all,
 };
 use crate::report::{RestorePlan, Summary, decode_restore, encode_restore, run_batch, summarize, summarize_restore};
 use openidea_plugin::views::{View, ViewEvent, Viewport, Views};
@@ -159,10 +159,13 @@ impl BranchCleaner {
             return Ok(());
         }
         let squashed = squashed_names(&session.rows);
+        let prune = any_checked_stale_worktree(&session.rows);
         let root = session.root.clone();
         let project = window_project(ctx)?;
         let git = Git::new(&project, &root);
         let task = host::begin_task(DELETING_TASK, true);
+        // Once for the batch: `git branch -d` refuses a branch of a missing worktree.
+        let pruned = if prune { git::prune_worktrees(&git) } else { Ok(()) };
         let total = names.len() as u32;
         let (outcomes, not_processed) = run_batch(
             &names,
@@ -171,7 +174,11 @@ impl BranchCleaner {
             |name| git::delete_branch(&git, name, squashed.contains(name)),
         );
         drop(task);
-        let notified = notify_deleted(&summarize(&outcomes, not_processed), &root);
+        let mut summary = summarize(&outcomes, not_processed);
+        if let Err(reason) = pruned {
+            summary.prepend_error(format!("git worktree prune: {reason}"));
+        }
+        let notified = notify_deleted(&summary, &root);
         self.reload_after_delete(&project, root, notified)
     }
 

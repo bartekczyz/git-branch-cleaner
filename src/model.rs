@@ -22,6 +22,8 @@ pub struct BranchRow {
     pub name: String,
     pub merged: Merged,
     pub checked: bool,
+    /// Checked out in a worktree whose folder is gone; deleting needs `git worktree prune`.
+    pub stale_worktree: bool,
 }
 
 /// A loaded branch list of one repository.
@@ -43,7 +45,12 @@ pub fn decode_session(text: &str) -> Option<Session> {
 
 /// Rows for `names`, sorted and de-duplicated; merged ones (by ancestry, or squashed
 /// among the `unmerged`) start checked.
-pub fn build_rows(mut names: Vec<String>, unmerged: &BTreeSet<String>, squashed: &BTreeSet<String>) -> Vec<BranchRow> {
+pub fn build_rows(
+    mut names: Vec<String>,
+    unmerged: &BTreeSet<String>,
+    squashed: &BTreeSet<String>,
+    stale_worktrees: &BTreeSet<String>,
+) -> Vec<BranchRow> {
     names.sort();
     names.dedup();
     names
@@ -54,9 +61,15 @@ pub fn build_rows(mut names: Vec<String>, unmerged: &BTreeSet<String>, squashed:
                 (true, true) => Merged::Squashed,
                 (true, false) => Merged::No,
             };
-            BranchRow { name, merged, checked: merged != Merged::No }
+            let stale_worktree = stale_worktrees.contains(&name);
+            BranchRow { name, merged, checked: merged != Merged::No, stale_worktree }
         })
         .collect()
+}
+
+/// A checked row needs `git worktree prune` before it can be deleted.
+pub fn any_checked_stale_worktree(rows: &[BranchRow]) -> bool {
+    rows.iter().any(|r| r.checked && r.stale_worktree)
 }
 
 /// Names of the rows merged by a squash merge.
@@ -150,7 +163,7 @@ mod tests {
 
     fn row(name: &str, merged: bool, checked: bool) -> BranchRow {
         let merged = if merged { Merged::Ancestor } else { Merged::No };
-        BranchRow { name: name.into(), merged, checked }
+        BranchRow { name: name.into(), merged, checked, stale_worktree: false }
     }
 
     fn strings(items: &[&str]) -> Vec<String> {
@@ -161,9 +174,11 @@ mod tests {
     fn builds_sorted_rows_with_merged_ones_checked() {
         let unmerged: BTreeSet<String> = ["b".to_owned(), "d".to_owned()].into();
         let squashed: BTreeSet<String> = ["d".to_owned()].into();
-        let rows = build_rows(strings(&["c", "b", "a", "c", "d"]), &unmerged, &squashed);
-        let squash = BranchRow { name: "d".into(), merged: Merged::Squashed, checked: true };
-        assert_eq!(rows, vec![row("a", true, true), row("b", false, false), row("c", true, true), squash]);
+        let stale: BTreeSet<String> = ["c".to_owned()].into();
+        let rows = build_rows(strings(&["c", "b", "a", "c", "d"]), &unmerged, &squashed, &stale);
+        let squash = BranchRow { name: "d".into(), merged: Merged::Squashed, checked: true, stale_worktree: false };
+        let in_stale = BranchRow { stale_worktree: true, ..row("c", true, true) };
+        assert_eq!(rows, vec![row("a", true, true), row("b", false, false), in_stale, squash]);
         assert_eq!(squashed_names(&rows).into_iter().collect::<Vec<_>>(), vec!["d"]);
     }
 
@@ -191,6 +206,14 @@ mod tests {
         assert!(!set_checked(&mut rows, 2, true));
         assert_eq!(checked_names(&rows), vec!["b"]);
         assert_eq!(checked_count(&rows), 1);
+    }
+
+    #[test]
+    fn finds_checked_rows_with_stale_worktrees() {
+        let stale = |name: &str, checked: bool| BranchRow { stale_worktree: true, ..row(name, true, checked) };
+        assert!(!any_checked_stale_worktree(&[row("a", true, true)]));
+        assert!(!any_checked_stale_worktree(&[stale("a", false), row("b", true, true)]));
+        assert!(any_checked_stale_worktree(&[row("a", true, true), stale("b", true)]));
     }
 
     #[test]

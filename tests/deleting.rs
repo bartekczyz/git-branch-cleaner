@@ -29,6 +29,7 @@ fn deleting_calls(host: &MockHost) -> Vec<Vec<String>> {
     let loading = |c: &Vec<String>| {
         matches!(c[0].as_str(), "version" | "for-each-ref" | "diff" | "log" | "patch-id")
             || c[..2] == ["merge-base", "HEAD"]
+            || c[..2] == ["worktree", "list"]
     };
     git_calls(host).into_iter().filter(|c| !loading(c)).collect()
 }
@@ -190,4 +191,59 @@ fn a_squash_merged_branch_is_deleted_without_asking() {
         host.notifications_with_actions()[0].actions[0].argument.as_deref().unwrap().contains(&fake_sha("squashed"))
     );
     assert!(git.borrow().branches.iter().all(|b| b.name != "squashed"));
+}
+
+fn with_stale_worktrees() -> FakeGit {
+    let mut git = sample();
+    git.branches.push(branch("stale").stale_worktree("/old-wt"));
+    git.branches.push(branch("stale-too").stale_worktree("/old-wt2"));
+    git
+}
+
+#[test]
+fn missing_worktrees_are_pruned_once_before_deleting() {
+    let (host, git, mut plugin) = opened(with_stale_worktrees());
+    assert_eq!(
+        rows(&mut plugin, &host),
+        Ok(vec![row("alpha", false), row("gone", true), row("stale", true), row("stale-too", true), row("zeta", true)])
+    );
+
+    press(&mut plugin, &host, "delete");
+
+    let calls = deleting_calls(&host);
+    assert_eq!(calls[0], vec!["worktree", "prune"]);
+    assert_eq!(calls.iter().filter(|c| c[0] == "worktree").count(), 1);
+    assert_eq!(host.notifications()[0].body, "Deleted 4 branches: gone, stale, stale-too, zeta");
+    assert!(git.borrow().branches.iter().all(|b| !b.name.starts_with("stale")));
+}
+
+#[test]
+fn nothing_is_pruned_unless_a_selected_branch_needs_it() {
+    let (host, _git, mut plugin) = opened(with_stale_worktrees());
+    check(&mut plugin, &host, 2, false);
+    check(&mut plugin, &host, 3, false);
+
+    press(&mut plugin, &host, "delete");
+
+    assert!(deleting_calls(&host).iter().all(|c| c[0] != "worktree"));
+    assert_eq!(host.notifications()[0].body, "Deleted 2 branches: gone, zeta");
+}
+
+#[test]
+fn a_failed_prune_is_reported_and_deleting_goes_on() {
+    let (host, _git, mut plugin) =
+        opened(FakeGit { prune_error: Some("fatal: cannot lock worktrees".into()), ..with_stale_worktrees() });
+
+    press(&mut plugin, &host, "delete");
+
+    assert_eq!(deleting_calls(&host)[0], vec!["worktree", "prune"]);
+    let notes = host.notifications();
+    assert_eq!(notes[0].body, "Deleted 2 branches: gone, zeta");
+    assert_eq!(notes[1].level, NotificationLevel::Error);
+    assert_eq!(
+        notes[1].body,
+        "git worktree prune: fatal: cannot lock worktrees\n\
+         stale: error: cannot delete branch 'stale' used by worktree at '/old-wt'\n\
+         stale-too: error: cannot delete branch 'stale-too' used by worktree at '/old-wt2'"
+    );
 }

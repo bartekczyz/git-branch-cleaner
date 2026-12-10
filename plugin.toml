@@ -16,7 +16,7 @@ required = ["project.read", "vcs.read", "process:git", "storage"]
 [capabilities.reasons]
 "project.read" = "Finds the project's root folder to pick the repository."
 "vcs.read" = "Lists the project's Git repositories and the repository chosen in the Git menu."
-"process:git" = "Lists local branches, checks which are merged into HEAD, deletes the ones you select and restores them on request."
+"process:git" = "Lists local branches and worktrees, checks which are merged into HEAD, prunes worktrees whose folder is gone, deletes the branches you select and restores them on request."
 "storage" = "Remembers the shown branch list and your selection while the plugin is idle."
 
 [[contributes.commands]]
