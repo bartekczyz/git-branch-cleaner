@@ -1,0 +1,14 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 312 64" width="312" height="64">
+  <title>Git Branch Cleaner</title>
+  <g transform="translate(8 8) scale(2)" fill="none" stroke-linecap="round" stroke-linejoin="round">
+    <!-- Swept Off: the stale branch's commit is flicked away, leaving a swipe trail -->
+    <path d="M5 5 V19" stroke="#2F3237" stroke-width="2.5"/>
+    <circle cx="5" cy="5" r="2.6" fill="#2F3237"/>
+    <circle cx="5" cy="19" r="2.6" fill="#2F3237"/>
+    <path d="M5 15 C 5 11.5 8 10 12 10" stroke="#2F3237" stroke-width="2.5"/>
+    <path d="M11.5 6.6 H15.2" stroke="#E07A1F" stroke-width="2.25"/>
+    <path d="M11.5 13.4 H15.2" stroke="#E07A1F" stroke-width="2.25"/>
+    <circle cx="19.2" cy="10" r="3" fill="#E07A1F"/>
+  </g>
+  <text x="70" y="41" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="24" letter-spacing="-0.2" fill="#2F3237"><tspan font-weight="500">Git Branch </tspan><tspan font-weight="700">Cleaner</tspan></text>
+</svg>
