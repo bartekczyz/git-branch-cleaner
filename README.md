@@ -8,8 +8,9 @@ Usage
 
 1. Run **Delete Old Branches...** from the Git branches popup, the **Tools** menu, Find Action, or with **⌃⌘B** (Ctrl+Cmd+B; Ctrl+Win/Super+B on Windows/Linux — rebind in **Settings › Keymap**).
 2. The **Branch Cleaner** tool window lists the local branches without a tracked branch: no upstream configured, or an upstream that no longer exists (`[gone]`). The current branch and branches checked out in other worktrees are never listed. Branches already merged into HEAD are checked; the others are unchecked.
+   - Squash merges count as merged: a branch whose changes reached HEAD as one squashed commit (as GitHub's "Squash and merge" does) is not an ancestor of HEAD, so the plugin compares patch ids instead — the branch's whole diff from its merge base with HEAD (`git diff` + `git patch-id --stable`) against those of HEAD's commits since that base. A match, or a branch with no net change, is checked. If any of these read-only git commands fails, the branch is treated as not merged.
 3. Adjust the checkboxes (**Select all** / **Select none** toggles every row), then press **Delete selected**.
-   - Each branch is deleted with `git branch -d`. If git refuses because the branch is not fully merged into HEAD, you are asked before it is force-deleted with `git branch -D`.
+   - Each branch is deleted with `git branch -d`. A squash-merged branch, which git refuses, is then deleted with `git branch -D` without asking. If git refuses any other branch because it is not fully merged into HEAD, you are asked before it is force-deleted with `git branch -D`.
    - Deletion runs as a cancellable background task; a notification lists what was deleted, kept or failed.
 4. **Restore** in that notification re-creates the deleted branches at the commits they pointed to.
 
@@ -26,7 +27,7 @@ Permissions
 |---|---|
 | `project.read` | Finds the project's root folder to pick the repository. |
 | `vcs.read` | Lists the project's Git repositories and the repository chosen in the Git menu. |
-| `process:git` (high risk) | Runs `git` to list branches, check which are merged into HEAD, delete the ones you select and restore them. |
+| `process:git` (high risk) | Runs `git` to list branches, check which are merged (or squash-merged) into HEAD, delete the ones you select and restore them. |
 | `storage` | Remembers the shown branch list and your selection while the plugin is idle. |
 
 Development

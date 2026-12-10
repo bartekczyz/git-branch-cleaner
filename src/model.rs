@@ -5,12 +5,22 @@ use crate::messages::{SELECT_ALL, SELECT_NONE};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 
+/// Whether, and how, a branch is merged into HEAD.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Merged {
+    No,
+    /// Reachable from HEAD (not listed by `--no-merged=HEAD`): `git branch -d` deletes it.
+    Ancestor,
+    /// Not reachable, but its changes are on HEAD as one commit (a squash merge), or it
+    /// changes nothing: `git branch -d` refuses it, `-D` is safe.
+    Squashed,
+}
+
 /// One branch offered for deletion.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BranchRow {
     pub name: String,
-    /// Fully merged into HEAD (not listed by `--no-merged=HEAD`).
-    pub merged: bool,
+    pub merged: Merged,
     pub checked: bool,
 }
 
@@ -31,17 +41,27 @@ pub fn decode_session(text: &str) -> Option<Session> {
     serde_json::from_str(text).ok()
 }
 
-/// Rows for `names`, sorted and de-duplicated; merged ones start checked.
-pub fn build_rows(mut names: Vec<String>, unmerged: &BTreeSet<String>) -> Vec<BranchRow> {
+/// Rows for `names`, sorted and de-duplicated; merged ones (by ancestry, or squashed
+/// among the `unmerged`) start checked.
+pub fn build_rows(mut names: Vec<String>, unmerged: &BTreeSet<String>, squashed: &BTreeSet<String>) -> Vec<BranchRow> {
     names.sort();
     names.dedup();
     names
         .into_iter()
         .map(|name| {
-            let merged = !unmerged.contains(&name);
-            BranchRow { name, merged, checked: merged }
+            let merged = match (unmerged.contains(&name), squashed.contains(&name)) {
+                (false, _) => Merged::Ancestor,
+                (true, true) => Merged::Squashed,
+                (true, false) => Merged::No,
+            };
+            BranchRow { name, merged, checked: merged != Merged::No }
         })
         .collect()
+}
+
+/// Names of the rows merged by a squash merge.
+pub fn squashed_names(rows: &[BranchRow]) -> BTreeSet<String> {
+    rows.iter().filter(|r| r.merged == Merged::Squashed).map(|r| r.name.clone()).collect()
 }
 
 /// Every row is checked (false for no rows).
@@ -129,6 +149,7 @@ mod tests {
     use super::*;
 
     fn row(name: &str, merged: bool, checked: bool) -> BranchRow {
+        let merged = if merged { Merged::Ancestor } else { Merged::No };
         BranchRow { name: name.into(), merged, checked }
     }
 
@@ -138,9 +159,12 @@ mod tests {
 
     #[test]
     fn builds_sorted_rows_with_merged_ones_checked() {
-        let unmerged: BTreeSet<String> = ["b".to_owned()].into();
-        let rows = build_rows(strings(&["c", "b", "a", "c"]), &unmerged);
-        assert_eq!(rows, vec![row("a", true, true), row("b", false, false), row("c", true, true)]);
+        let unmerged: BTreeSet<String> = ["b".to_owned(), "d".to_owned()].into();
+        let squashed: BTreeSet<String> = ["d".to_owned()].into();
+        let rows = build_rows(strings(&["c", "b", "a", "c", "d"]), &unmerged, &squashed);
+        let squash = BranchRow { name: "d".into(), merged: Merged::Squashed, checked: true };
+        assert_eq!(rows, vec![row("a", true, true), row("b", false, false), row("c", true, true), squash]);
+        assert_eq!(squashed_names(&rows).into_iter().collect::<Vec<_>>(), vec!["d"]);
     }
 
     #[test]

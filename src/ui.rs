@@ -34,12 +34,19 @@ pub fn render(session: Option<&Session>) -> View {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model::BranchRow;
+    use crate::model::{BranchRow, Merged};
 
     fn session(rows: &[(&str, bool)]) -> Session {
         Session {
             root: "/repo".into(),
-            rows: rows.iter().map(|&(n, c)| BranchRow { name: n.into(), merged: c, checked: c }).collect(),
+            rows: rows
+                .iter()
+                .map(|&(n, c)| BranchRow {
+                    name: n.into(),
+                    merged: if c { Merged::Ancestor } else { Merged::No },
+                    checked: c,
+                })
+                .collect(),
         }
     }
 

@@ -24,8 +24,13 @@ fn check(plugin: &mut BranchCleaner, host: &MockHost, index: usize, checked: boo
     plugin.handle(VIEW, event, &host.invocation()).unwrap();
 }
 
+/// git calls other than the (re)loads.
 fn deleting_calls(host: &MockHost) -> Vec<Vec<String>> {
-    git_calls(host).into_iter().filter(|c| c[0] != "version" && c[0] != "for-each-ref").collect()
+    let loading = |c: &Vec<String>| {
+        matches!(c[0].as_str(), "version" | "for-each-ref" | "diff" | "log" | "patch-id")
+            || c[..2] == ["merge-base", "HEAD"]
+    };
+    git_calls(host).into_iter().filter(|c| !loading(c)).collect()
 }
 
 fn calls(items: &[&[&str]]) -> Vec<Vec<String>> {
@@ -159,4 +164,30 @@ fn nothing_checked_deletes_nothing() {
     assert!(deleting_calls(&host).is_empty());
     assert!(host.notifications().is_empty());
     assert_eq!(host.tasks().len(), 1, "only the initial load");
+}
+
+#[test]
+fn a_squash_merged_branch_is_deleted_without_asking() {
+    let mut git = sample();
+    git.branches.retain(|b| b.name != "gone" && b.name != "zeta");
+    git.branches.push(branch("squashed").squashed());
+    let (host, git, mut plugin) = opened(git);
+    assert_eq!(rows(&mut plugin, &host), Ok(vec![row("alpha", false), row("squashed", true)]));
+    // No scripted answer: a confirmation would be declined.
+
+    press(&mut plugin, &host, "delete");
+
+    assert_eq!(
+        deleting_calls(&host),
+        calls(&[
+            &["rev-parse", "--verify", "--quiet", "refs/heads/squashed"],
+            &["branch", "-d", "squashed"],
+            &["branch", "-D", "squashed"],
+        ])
+    );
+    assert_eq!(host.notifications()[0].body, "Deleted 1 branch: squashed");
+    assert!(
+        host.notifications_with_actions()[0].actions[0].argument.as_deref().unwrap().contains(&fake_sha("squashed"))
+    );
+    assert!(git.borrow().branches.iter().all(|b| b.name != "squashed"));
 }

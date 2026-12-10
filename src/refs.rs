@@ -95,6 +95,23 @@ fn short_name(refname: &str) -> Result<String, String> {
     }
 }
 
+/// The id `git patch-id --stable` printed for one diff: the first word of its output.
+/// `None` when it printed none (an empty or unparseable diff).
+pub fn parse_patch_id(stdout: &str) -> Option<String> {
+    stdout.split_whitespace().next().filter(|id| is_object_id(id)).map(str::to_owned)
+}
+
+/// The patch ids `git patch-id --stable` printed for a log: the first word of every
+/// `<patch-id> <commit>` line.
+pub fn parse_patch_ids(stdout: &str) -> BTreeSet<String> {
+    stdout
+        .lines()
+        .filter_map(|line| line.split_whitespace().next())
+        .filter(|id| is_object_id(id))
+        .map(str::to_owned)
+        .collect()
+}
+
 /// The process exited with status 0.
 pub fn succeeded(out: &ProcessOutput) -> bool {
     out.status == Some(0)
@@ -228,6 +245,26 @@ mod tests {
         assert_eq!(names.into_iter().collect::<Vec<_>>(), vec!["a/x", "b"]);
         assert!(parse_ref_names("").unwrap().is_empty());
         assert!(parse_ref_names("  a\n").is_err(), "not machine-readable output");
+    }
+
+    #[test]
+    fn reads_the_patch_id_of_one_diff() {
+        let id = "f2690d06053d166fc9f84eb6569b7070d6cbd3f3";
+        assert_eq!(parse_patch_id(&format!("{id} 0000000000000000000000000000000000000000\n")), Some(id.into()));
+        assert_eq!(parse_patch_id(&format!("\n{id}\n")), Some(id.into()));
+        assert_eq!(parse_patch_id(""), None, "no diff, no id");
+        assert_eq!(parse_patch_id("fatal: oops\n"), None, "not an id");
+    }
+
+    #[test]
+    fn reads_the_patch_ids_of_a_log() {
+        let a = "a".repeat(40);
+        let b = "b".repeat(40);
+        let c = "c".repeat(40);
+        let ids = parse_patch_ids(&format!("{a} {c}\n{b} {c}\r\n\n{a} {b}\n"));
+        assert_eq!(ids.into_iter().collect::<Vec<_>>(), vec![a, b]);
+        assert!(parse_patch_ids("").is_empty());
+        assert!(parse_patch_ids("garbage line\n").is_empty());
     }
 
     #[test]

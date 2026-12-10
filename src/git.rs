@@ -6,6 +6,7 @@ use crate::refs::{self, failure_message, succeeded};
 use crate::report::Outcome;
 use openidea_plugin::host::{self, Command};
 use openidea_plugin::{Error, ProcessOutput, Project, Task};
+use std::collections::{BTreeMap, BTreeSet};
 
 /// git in one repository; runs as `git -C <root> …` in the project.
 pub struct Git<'a> {
@@ -21,10 +22,29 @@ impl<'a> Git<'a> {
     /// Runs `git -C <root> <args>`. `Err` is a host error (not granted, cancelled…);
     /// a failing git is `Ok` with a non-zero status.
     pub fn run(&self, args: &[&str]) -> Result<ProcessOutput, Error> {
+        self.run_with_input(args, None)
+    }
+
+    /// [`Self::run`] with `stdin` as the process's input.
+    pub fn run_with_input(&self, args: &[&str], stdin: Option<&str>) -> Result<ProcessOutput, Error> {
         let cmd = Command::new("git").arg("-C").arg(self.root).args(args.iter().copied());
-        host::run_command(&cmd, Some(self.project), None)
+        host::run_command(&cmd, Some(self.project), stdin)
+    }
+
+    /// stdout of a successful run. `None` when git failed or the host refused or
+    /// limited it (e.g. too much output); only a cancel is an error.
+    fn output(&self, args: &[&str], stdin: Option<&str>) -> Result<Option<String>, Error> {
+        match self.run_with_input(args, stdin) {
+            Ok(out) if succeeded(&out) => Ok(Some(out.stdout)),
+            Err(Error::Cancelled) => Err(Error::Cancelled),
+            _ => Ok(None),
+        }
     }
 }
+
+/// Plain `git diff` / `git log -p` output whatever the user's config says, so patch ids
+/// of both sides are computed alike.
+const PLAIN_DIFF: [&str; 3] = ["--no-color", "--no-ext-diff", "--no-textconv"];
 
 /// Why the branch list could not be loaded.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -71,7 +91,18 @@ pub fn load(git: &Git, task: &Task) -> Result<Vec<BranchRow>, LoadError> {
         return Err(LoadError::Failed(failure_message(&unmerged)));
     }
     let unmerged = refs::parse_ref_names(&unmerged.stdout).map_err(LoadError::Failed)?;
-    Ok(build_rows(names, &unmerged))
+    let suspects: Vec<&String> = names.iter().filter(|n| unmerged.contains(*n)).collect();
+    let (mut squashed, mut head_ids) = (BTreeSet::new(), BTreeMap::new());
+    for (i, name) in suspects.iter().enumerate() {
+        if task.is_cancelled() {
+            return Err(LoadError::Host(Error::Cancelled));
+        }
+        task.report(i as u32, Some(suspects.len() as u32), Some(name));
+        if is_squash_merged(git, name, &mut head_ids)? {
+            squashed.insert((*name).clone());
+        }
+    }
+    Ok(build_rows(names, &unmerged, &squashed))
 }
 
 fn step(task: &Task, done: u32) -> Result<(), LoadError> {
@@ -82,9 +113,49 @@ fn step(task: &Task, done: u32) -> Result<(), LoadError> {
     Ok(())
 }
 
-/// Deletes one branch: `git branch -d`; when git refuses because the branch is not
-/// merged into HEAD, asks, then `git branch -D`.
-pub fn delete_branch(git: &Git, name: &str) -> Result<Outcome, Error> {
+/// Whether the changes of `name`, which HEAD does not reach, are on HEAD anyway: its
+/// diff from the merge base has the patch id of a HEAD commit since that base (a squash
+/// merge), or is empty. Read-only; any failure answers `false` (the branch stays
+/// unchecked and deleting it asks first). `head_ids` caches HEAD's patch ids per base.
+fn is_squash_merged(
+    git: &Git,
+    name: &str,
+    head_ids: &mut BTreeMap<String, Option<BTreeSet<String>>>,
+) -> Result<bool, Error> {
+    let full = format!("refs/heads/{name}");
+    let Some(base) = git.output(&["merge-base", "HEAD", &full], None)? else { return Ok(false) };
+    let base = base.trim().to_owned();
+    if !refs::is_object_id(&base) {
+        return Ok(false);
+    }
+    let diff_args = [&["diff"][..], &PLAIN_DIFF, &[&base, &full]].concat();
+    let Some(diff) = git.output(&diff_args, None)? else { return Ok(false) };
+    if diff.is_empty() {
+        return Ok(true);
+    }
+    let Some(id) = git.output(&["patch-id", "--stable"], Some(&diff))?.as_deref().and_then(refs::parse_patch_id) else {
+        return Ok(false);
+    };
+    if !head_ids.contains_key(&base) {
+        let ids = head_patch_ids(git, &base)?;
+        head_ids.insert(base.clone(), ids);
+    }
+    Ok(head_ids[&base].as_ref().is_some_and(|ids| ids.contains(&id)))
+}
+
+/// Patch ids of HEAD's commits since `base`; `None` when git fails.
+fn head_patch_ids(git: &Git, base: &str) -> Result<Option<BTreeSet<String>>, Error> {
+    let range = format!("{base}..HEAD");
+    let log_args = [&["log", "-p"][..], &PLAIN_DIFF, &["--format=commit%x20%H", &range]].concat();
+    let Some(log) = git.output(&log_args, None)? else { return Ok(None) };
+    let ids = git.output(&["patch-id", "--stable"], Some(&log))?;
+    Ok(ids.as_deref().map(refs::parse_patch_ids))
+}
+
+/// Deletes one branch: `git branch -d`; when git refuses, a `squashed` branch (see
+/// [`crate::model::Merged::Squashed`]) is deleted with `git branch -D` right away, any
+/// other one only when it is not merged into HEAD and the user confirms.
+pub fn delete_branch(git: &Git, name: &str, squashed: bool) -> Result<Outcome, Error> {
     let full = format!("refs/heads/{name}");
     let failed = |reason: String| Outcome::Failed { name: name.to_owned(), reason };
     let tip = git.run(&["rev-parse", "--verify", "--quiet", &full])?;
@@ -95,6 +166,15 @@ pub fn delete_branch(git: &Git, name: &str) -> Result<Outcome, Error> {
     let safe = git.run(&["branch", "-d", name])?;
     if succeeded(&safe) {
         return Ok(Outcome::Deleted { name: name.to_owned(), sha, forced: false });
+    }
+    if squashed {
+        // Merged by a squash merge: `-d` cannot see that, but nothing is lost.
+        let forced = git.run(&["branch", "-D", name])?;
+        return Ok(if succeeded(&forced) {
+            Outcome::Deleted { name: name.to_owned(), sha, forced: false }
+        } else {
+            failed(failure_message(&forced))
+        });
     }
     // Exit status 1: not an ancestor of HEAD, so `-d` refused it as not fully merged.
     let ancestor = git.run(&["merge-base", "--is-ancestor", &full, "HEAD"])?;

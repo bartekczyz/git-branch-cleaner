@@ -40,7 +40,7 @@ fn lists_candidates_sorted_with_merged_ones_checked() {
         ]
     );
     assert_eq!(calls[2], vec!["for-each-ref", "--no-merged=HEAD", "--format=%(refname)", "refs/heads"]);
-    assert_eq!(calls.len(), 3);
+    assert_eq!(calls[3..], [squash_check("alpha"), head_patch_ids()].concat()[..], "only unmerged ones are checked");
     assert!(host.process_runs().iter().all(|r| r.program == "git" && r.cwd.as_deref() == Some(ROOT)));
 }
 
@@ -303,4 +303,78 @@ fn without_storage_the_list_still_works_in_memory() {
     plugin.handle(VIEW, ViewEvent::Field("row:0".into(), "true".into()), &host.invocation()).unwrap();
 
     assert_eq!(rows(&mut plugin, &host), Ok(vec![row("alpha", true), row("gone", true), row("zeta", true)]));
+}
+
+#[test]
+fn squash_merged_branches_are_checked() {
+    let mut git = sample();
+    git.branches.push(branch("squashed").squashed());
+    git.branches.push(branch("squashed-too").squashed());
+    git.branches.push(branch("no-change").empty_diff());
+    let (host, _git) = install(git);
+    let mut plugin = BranchCleaner::default();
+    open(&mut plugin, &host).unwrap();
+
+    assert_eq!(
+        rows(&mut plugin, &host),
+        Ok(vec![
+            row("alpha", false),
+            row("gone", true),
+            row("no-change", true),
+            row("squashed", true),
+            row("squashed-too", true),
+            row("zeta", true),
+        ])
+    );
+    assert_eq!(
+        git_calls(&host)[3..],
+        [
+            squash_check("alpha"),
+            head_patch_ids(),
+            squash_check("no-change")[..2].to_vec(),
+            squash_check("squashed"),
+            squash_check("squashed-too"),
+        ]
+        .concat()[..],
+        "HEAD's patch ids are listed once per merge base; an empty diff needs no patch id"
+    );
+    assert!(host.notifications().is_empty());
+    let task = &host.tasks()[0];
+    assert!(task.reports.contains(&(1, Some(4), Some("no-change".into()))), "{:?}", task.reports);
+}
+
+#[test]
+fn a_failing_squash_check_leaves_the_branch_unchecked() {
+    let mut git = sample();
+    git.branches.push(branch("squashed").squashed());
+    git.diff_error = Some("squashed".into());
+    let (host, _git) = install(git);
+    let mut plugin = BranchCleaner::default();
+    open(&mut plugin, &host).unwrap();
+
+    assert_eq!(
+        rows(&mut plugin, &host),
+        Ok(vec![row("alpha", false), row("gone", true), row("squashed", false), row("zeta", true)])
+    );
+    assert!(host.notifications().is_empty(), "not a load failure");
+}
+
+#[test]
+fn a_squash_check_host_error_leaves_the_branch_unchecked() {
+    let mut git = sample();
+    git.branches.push(branch("squashed").squashed());
+    let (host, git) = install(git);
+    host.on_process("git", move |args, stdin| {
+        if args.iter().any(|a| a == "log") {
+            return Err(Error::Failed("output exceeds 4 MiB".into()));
+        }
+        git.borrow_mut().run(args, stdin)
+    });
+    let mut plugin = BranchCleaner::default();
+    open(&mut plugin, &host).unwrap();
+
+    assert_eq!(
+        rows(&mut plugin, &host),
+        Ok(vec![row("alpha", false), row("gone", true), row("squashed", false), row("zeta", true)])
+    );
 }

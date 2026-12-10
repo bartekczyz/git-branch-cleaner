@@ -11,7 +11,8 @@ pub mod ui;
 use crate::git::{Git, LoadError};
 use crate::messages::*;
 use crate::model::{
-    Session, checked_names, decode_session, encode_session, parse_row_key, select_repository, set_checked, toggle_all,
+    Session, checked_names, decode_session, encode_session, parse_row_key, select_repository, set_checked,
+    squashed_names, toggle_all,
 };
 use crate::report::{RestorePlan, Summary, decode_restore, encode_restore, run_batch, summarize, summarize_restore};
 use openidea_plugin::views::{View, ViewEvent, Viewport, Views};
@@ -157,6 +158,7 @@ impl BranchCleaner {
         if names.is_empty() {
             return Ok(());
         }
+        let squashed = squashed_names(&session.rows);
         let root = session.root.clone();
         let project = window_project(ctx)?;
         let git = Git::new(&project, &root);
@@ -166,7 +168,7 @@ impl BranchCleaner {
             &names,
             || task.is_cancelled(),
             |i, name| task.report(i as u32, Some(total), Some(name)),
-            |name| git::delete_branch(&git, name),
+            |name| git::delete_branch(&git, name, squashed.contains(name)),
         );
         drop(task);
         let notified = notify_deleted(&summarize(&outcomes, not_processed), &root);

@@ -1,7 +1,10 @@
 //! Checks the git formats and parsing against the real git on this machine, in a
 //! throw-away repository. Skipped when git is not installed.
 
-use git_branch_cleaner::refs::{BRANCH_FORMAT, REFNAME_FORMAT, candidate_names, parse_branches, parse_ref_names};
+use git_branch_cleaner::refs::{
+    BRANCH_FORMAT, REFNAME_FORMAT, candidate_names, parse_branches, parse_patch_id, parse_patch_ids, parse_ref_names,
+};
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
@@ -28,6 +31,22 @@ const REPO_ENV: &[&str] = &[
 /// Runs git in `dir`, isolated from the user's and the system's git config and from
 /// any repository inherited through the environment.
 fn git(dir: &Path, args: &[&str]) -> Output {
+    command(dir, args).output().expect("git runs")
+}
+
+/// [`git`] with `stdin` as input.
+fn git_input(dir: &Path, args: &[&str], stdin: &str) -> Output {
+    let mut child = command(dir, args)
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .expect("git runs");
+    child.stdin.take().unwrap().write_all(stdin.as_bytes()).unwrap();
+    child.wait_with_output().unwrap()
+}
+
+fn command(dir: &Path, args: &[&str]) -> Command {
     let mut command = Command::new("git");
     for var in REPO_ENV {
         command.env_remove(var);
@@ -37,9 +56,8 @@ fn git(dir: &Path, args: &[&str]) -> Output {
         .env("GIT_CONFIG_GLOBAL", "/dev/null")
         .env("GIT_CONFIG_NOSYSTEM", "1")
         .args(["-c", "user.name=Test", "-c", "user.email=test@example.com", "-c", "commit.gpgsign=false"])
-        .args(args)
-        .output()
-        .expect("git runs")
+        .args(args);
+    command
 }
 
 fn ok(dir: &Path, args: &[&str]) -> String {
@@ -48,17 +66,32 @@ fn ok(dir: &Path, args: &[&str]) -> String {
     String::from_utf8(out.stdout).unwrap()
 }
 
+fn stdout(out: Output) -> String {
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    String::from_utf8(out.stdout).unwrap()
+}
+
+fn git_missing() -> bool {
+    let missing = Command::new("git").arg("--version").output().is_err();
+    if missing {
+        eprintln!("git is not installed; skipped");
+    }
+    missing
+}
+
+/// A fresh directory with an empty `repo` folder; unique across the tests running at once.
 fn scratch() -> PathBuf {
+    static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
-    let dir = std::env::temp_dir().join(format!("gbc-{}-{nanos}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("gbc-{}-{nanos}-{n}", std::process::id()));
     std::fs::create_dir_all(dir.join("repo")).unwrap();
     dir
 }
 
 #[test]
 fn formats_and_parsing_match_real_git() {
-    if Command::new("git").arg("--version").output().is_err() {
-        eprintln!("git is not installed; skipped");
+    if git_missing() {
         return;
     }
     let base = scratch();
@@ -99,6 +132,79 @@ fn formats_and_parsing_match_real_git() {
     assert_eq!(git(&repo, &["merge-base", "--is-ancestor", "refs/heads/unmerged", "HEAD"]).status.code(), Some(1));
     assert_eq!(git(&repo, &["merge-base", "--is-ancestor", "refs/heads/local", "HEAD"]).status.code(), Some(0));
     assert_eq!(git(&repo, &["branch", "-d", "in-worktree"]).status.code(), Some(1), "checked out elsewhere");
+
+    std::fs::remove_dir_all(&base).ok();
+}
+
+/// The squash-merge check of `git::load`, step by step: `true` when the branch's diff
+/// from its merge base has the patch id of a HEAD commit since that base.
+fn squash_merged(repo: &Path, name: &str) -> bool {
+    let full = format!("refs/heads/{name}");
+    let base = stdout(git(repo, &["merge-base", "HEAD", &full]));
+    let base = base.trim();
+    let diff = stdout(git(repo, &["diff", "--no-color", "--no-ext-diff", "--no-textconv", base, &full]));
+    if diff.is_empty() {
+        return true;
+    }
+    let id = parse_patch_id(&stdout(git_input(repo, &["patch-id", "--stable"], &diff))).expect("a patch id");
+    let range = format!("{base}..HEAD");
+    let log = stdout(git(
+        repo,
+        &["log", "-p", "--no-color", "--no-ext-diff", "--no-textconv", "--format=commit%x20%H", &range],
+    ));
+    parse_patch_ids(&stdout(git_input(repo, &["patch-id", "--stable"], &log))).contains(&id)
+}
+
+#[test]
+fn squash_merges_are_detected_with_real_git() {
+    if git_missing() {
+        return;
+    }
+    let base = scratch();
+    let repo = base.join("repo");
+    let write = |file: &str, text: &str| std::fs::write(repo.join(file), text).unwrap();
+    ok(&repo, &["init", "-q", "-b", "main"]);
+    write("a.txt", "one\n");
+    ok(&repo, &["add", "."]);
+    ok(&repo, &["commit", "-q", "-m", "first"]);
+    // `squashed`: two commits, squash-merged into main by one commit.
+    ok(&repo, &["checkout", "-q", "-b", "squashed"]);
+    write("a.txt", "one\ntwo\n");
+    ok(&repo, &["commit", "-q", "-am", "two"]);
+    write("b.txt", "new\n");
+    ok(&repo, &["add", "."]);
+    ok(&repo, &["commit", "-q", "-m", "b"]);
+    // `pending`: a change main never got.
+    ok(&repo, &["checkout", "-q", "-b", "pending", "main"]);
+    write("c.txt", "pending\n");
+    ok(&repo, &["add", "."]);
+    ok(&repo, &["commit", "-q", "-m", "pending"]);
+    ok(&repo, &["checkout", "-q", "main"]);
+    write("d.txt", "main moved on\n");
+    ok(&repo, &["add", "."]);
+    ok(&repo, &["commit", "-q", "-m", "on main"]);
+    ok(&repo, &["merge", "-q", "--squash", "squashed"]);
+    ok(&repo, &["commit", "-q", "-m", "squash merge"]);
+    write("a.txt", "one\ntwo\nthree\n");
+    ok(&repo, &["commit", "-q", "-am", "after"]);
+    // `reverted`: changes and changes back; no net change.
+    ok(&repo, &["checkout", "-q", "-b", "reverted"]);
+    write("e.txt", "tmp\n");
+    ok(&repo, &["add", "."]);
+    ok(&repo, &["commit", "-q", "-m", "add"]);
+    ok(&repo, &["rm", "-q", "e.txt"]);
+    ok(&repo, &["commit", "-q", "-m", "remove"]);
+    ok(&repo, &["checkout", "-q", "main"]);
+
+    let unmerged = parse_ref_names(&ok(&repo, &["for-each-ref", "--no-merged=HEAD", REFNAME_FORMAT, "refs/heads"]));
+    assert_eq!(unmerged.unwrap().into_iter().collect::<Vec<_>>(), vec!["pending", "reverted", "squashed"]);
+    assert!(squash_merged(&repo, "squashed"));
+    assert!(squash_merged(&repo, "reverted"), "no net change");
+    assert!(!squash_merged(&repo, "pending"));
+
+    // What deleting relies on: `-d` refuses a squash-merged branch, `-D` deletes it.
+    assert_eq!(git(&repo, &["branch", "-d", "squashed"]).status.code(), Some(1));
+    assert!(git(&repo, &["branch", "-D", "squashed"]).status.success());
 
     std::fs::remove_dir_all(&base).ok();
 }

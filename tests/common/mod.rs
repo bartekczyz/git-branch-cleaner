@@ -20,6 +20,10 @@ pub struct FakeBranch {
     pub worktree: String,
     /// Reachable from HEAD.
     pub merged: bool,
+    /// Not reachable, but its changes were squash-merged into a HEAD commit.
+    pub squashed: bool,
+    /// Its tree equals its merge base's (no net change).
+    pub empty_diff: bool,
     pub sha: String,
 }
 
@@ -31,8 +35,18 @@ pub fn branch(name: &str) -> FakeBranch {
         track: String::new(),
         worktree: String::new(),
         merged: true,
+        squashed: false,
+        empty_diff: false,
         sha: fake_sha(name),
     }
+}
+
+/// The merge base of every branch with HEAD in the scripted repository.
+pub const MERGE_BASE: &str = "00000000000000000000000000000000000000bb";
+
+/// The scripted patch id of a branch's changes.
+pub fn patch_id(name: &str) -> String {
+    fake_sha(name).replacen('0', "f", 1)
 }
 
 /// A distinct 40-hex object id per name: the name's bytes in hex, zero-padded on the left.
@@ -61,6 +75,16 @@ impl FakeBranch {
         self.merged = false;
         self
     }
+    pub fn squashed(mut self) -> Self {
+        self.merged = false;
+        self.squashed = true;
+        self
+    }
+    pub fn empty_diff(mut self) -> Self {
+        self.merged = false;
+        self.empty_diff = true;
+        self
+    }
 }
 
 /// The scripted git: answers the commands the plugin runs from `branches`.
@@ -74,6 +98,8 @@ pub struct FakeGit {
     pub delete_error: Option<(String, String)>,
     /// Branch whose restore (`git branch <name> <sha>`) is cancelled by the host.
     pub restore_cancelled: Option<String>,
+    /// Branch whose `git diff` against its merge base fails (squash check).
+    pub diff_error: Option<String>,
 }
 
 impl Default for FakeGit {
@@ -84,6 +110,7 @@ impl Default for FakeGit {
             unmerged_error: None,
             delete_error: None,
             restore_cancelled: None,
+            diff_error: None,
         }
     }
 }
@@ -106,7 +133,7 @@ impl FakeGit {
         ok(format!("Deleted branch {name}.\n"))
     }
 
-    pub fn run(&mut self, args: &[String]) -> Result<ProcessOutput, Error> {
+    pub fn run(&mut self, args: &[String], stdin: Option<&str>) -> Result<ProcessOutput, Error> {
         let args: Vec<&str> = args.iter().map(String::as_str).collect();
         let ["-C", ROOT, rest @ ..] = args.as_slice() else { panic!("git without -C {ROOT}: {args:?}") };
         match rest {
@@ -154,6 +181,49 @@ impl FakeGit {
                 }
             }
             ["branch", "-D", name] => self.remove(name),
+            ["merge-base", "HEAD", full] => match full.strip_prefix("refs/heads/").and_then(|n| self.find(n)) {
+                Some(_) => ok(format!("{MERGE_BASE}\n")),
+                None => exit(128, "fatal: Not a valid object name"),
+            },
+            ["diff", "--no-color", "--no-ext-diff", "--no-textconv", MERGE_BASE, full] => {
+                let name = full.strip_prefix("refs/heads/").unwrap();
+                if self.diff_error.as_deref() == Some(name) {
+                    return exit(128, "fatal: bad object");
+                }
+                match self.find(name) {
+                    Some(b) if b.empty_diff => ok(String::new()),
+                    Some(_) => ok(format!("diff --git a/{name} b/{name}\n+change\n")),
+                    None => exit(128, "fatal: bad revision"),
+                }
+            }
+            ["log", "-p", "--no-color", "--no-ext-diff", "--no-textconv", "--format=commit%x20%H", range]
+                if *range == format!("{MERGE_BASE}..HEAD") =>
+            {
+                let mut text = format!("commit {}\n\ndiff --git a/unrelated b/unrelated\n+x\n", fake_sha("head"));
+                for b in self.branches.iter().filter(|b| b.squashed) {
+                    text.push_str(&format!(
+                        "commit {}\n\ndiff --git a/{} b/{}\n+change\n",
+                        fake_sha("squash"),
+                        b.name,
+                        b.name
+                    ));
+                }
+                ok(text)
+            }
+            ["patch-id", "--stable"] => {
+                // One id per diff; the commit is the preceding `commit` line, zeros without one.
+                let mut commit = "0".repeat(40);
+                let mut out = String::new();
+                for line in stdin.expect("patch-id reads stdin").lines() {
+                    if let Some(sha) = line.strip_prefix("commit ") {
+                        commit = sha.to_owned();
+                    } else if let Some(rest) = line.strip_prefix("diff --git a/") {
+                        let name = rest.split(' ').next().unwrap();
+                        out.push_str(&format!("{} {commit}\n", patch_id(name)));
+                    }
+                }
+                ok(out)
+            }
             ["branch", name, sha] => {
                 if self.restore_cancelled.as_deref() == Some(*name) {
                     return Err(Error::Cancelled);
@@ -176,7 +246,7 @@ pub fn install(git: FakeGit) -> (MockHost, Rc<RefCell<FakeGit>>) {
     host.set_vcs_repositories(vec![RepositoryInfo { root: ROOT.into(), ..Default::default() }]);
     let git = Rc::new(RefCell::new(git));
     let handler = git.clone();
-    host.on_process("git", move |args, _stdin| handler.borrow_mut().run(args));
+    host.on_process("git", move |args, stdin| handler.borrow_mut().run(args, stdin));
     (host, git)
 }
 
@@ -209,6 +279,36 @@ pub fn rows(plugin: &mut BranchCleaner, host: &MockHost) -> Result<Vec<(String, 
         Body::Message(text) => Err(text),
         other => panic!("unexpected body {other:?}"),
     }
+}
+
+/// The read-only squash-merge check of one branch, after `for-each-ref --no-merged`.
+pub fn squash_check(name: &str) -> Vec<Vec<String>> {
+    let full = format!("refs/heads/{name}");
+    vec![
+        strings(&["merge-base", "HEAD", &full]),
+        strings(&["diff", "--no-color", "--no-ext-diff", "--no-textconv", MERGE_BASE, &full]),
+        strings(&["patch-id", "--stable"]),
+    ]
+}
+
+/// Lists HEAD's patch ids since the merge base (once per merge base).
+pub fn head_patch_ids() -> Vec<Vec<String>> {
+    vec![
+        strings(&[
+            "log",
+            "-p",
+            "--no-color",
+            "--no-ext-diff",
+            "--no-textconv",
+            "--format=commit%x20%H",
+            &format!("{MERGE_BASE}..HEAD"),
+        ]),
+        strings(&["patch-id", "--stable"]),
+    ]
+}
+
+pub fn strings(items: &[&str]) -> Vec<String> {
+    items.iter().map(|s| (*s).to_owned()).collect()
 }
 
 /// `git` arguments after `-C /repo`, in call order.
