@@ -2,6 +2,7 @@
 #![allow(dead_code)]
 
 use git_branch_cleaner::BranchCleaner;
+use git_branch_cleaner::git::PLAIN_DIFF;
 use openidea_plugin::mock::MockHost;
 use openidea_plugin::views::{Body, FieldValue, View, Views};
 use openidea_plugin::{Error, ProcessOutput, RepositoryInfo};
@@ -113,6 +114,8 @@ pub struct FakeGit {
     pub worktree_list_fails: bool,
     /// stderr of a failing `git worktree prune`.
     pub prune_error: Option<String>,
+    /// `git worktree prune` is cancelled by the host.
+    pub prune_cancelled: bool,
 }
 
 impl Default for FakeGit {
@@ -126,6 +129,7 @@ impl Default for FakeGit {
             diff_error: None,
             worktree_list_fails: false,
             prune_error: None,
+            prune_cancelled: false,
         }
     }
 }
@@ -151,6 +155,21 @@ impl FakeGit {
     pub fn run(&mut self, args: &[String], stdin: Option<&str>) -> Result<ProcessOutput, Error> {
         let args: Vec<&str> = args.iter().map(String::as_str).collect();
         let ["-C", ROOT, rest @ ..] = args.as_slice() else { panic!("git without -C {ROOT}: {args:?}") };
+        // `diff` / `log -p` of patches always carry PLAIN_DIFF right after the command;
+        // match without it.
+        let plain: Vec<&str>;
+        let rest: &[&str] = match rest {
+            ["diff", "--name-only", ..] => rest,
+            ["diff", tail @ ..] | ["log", "-p", tail @ ..] => {
+                let command = &rest[..rest.len() - tail.len()];
+                let Some(tail) = tail.strip_prefix(&PLAIN_DIFF[..]) else {
+                    panic!("diff without PLAIN_DIFF: {rest:?}")
+                };
+                plain = [command, tail].concat();
+                &plain
+            }
+            _ => rest,
+        };
         match rest {
             ["version"] => ok(self.version.clone()),
             ["for-each-ref", format, "refs/heads"] if format.starts_with("--format=%(refname)%09") => {
@@ -223,6 +242,9 @@ impl FakeGit {
                     .collect())
             }
             ["worktree", "prune"] => {
+                if self.prune_cancelled {
+                    return Err(Error::Cancelled);
+                }
                 if let Some(stderr) = &self.prune_error {
                     return exit(128, stderr);
                 }
@@ -236,7 +258,7 @@ impl FakeGit {
                 Some(_) => ok(format!("{MERGE_BASE}\n")),
                 None => exit(128, "fatal: Not a valid object name"),
             },
-            ["diff", "--no-color", "--no-ext-diff", "--no-textconv", MERGE_BASE, full] => {
+            ["diff", MERGE_BASE, full] => {
                 let name = full.strip_prefix("refs/heads/").unwrap();
                 if self.diff_error.as_deref() == Some(name) {
                     return exit(128, "fatal: bad object");
@@ -247,11 +269,17 @@ impl FakeGit {
                     None => exit(128, "fatal: bad revision"),
                 }
             }
-            ["log", "-p", "--no-color", "--no-ext-diff", "--no-textconv", "--format=commit%x20%H", range]
+            ["diff", "--name-only", "-z", "--no-renames", "--ignore-submodules=none", MERGE_BASE, full] => {
+                ok(format!("{}\0", full.strip_prefix("refs/heads/").unwrap()))
+            }
+            ["log", "-p", "--full-diff", "--format=commit%x20%H", range, "--", paths @ ..]
                 if *range == format!("{MERGE_BASE}..HEAD") =>
             {
-                let mut text = format!("commit {}\n\ndiff --git a/unrelated b/unrelated\n+x\n", fake_sha("head"));
-                for b in self.branches.iter().filter(|b| b.squashed) {
+                // Path-limited: the commits touching those paths (a branch changes the file
+                // named like it), whole.
+                let touches = |b: &FakeBranch| paths.contains(&format!(":(literal){}", b.name).as_str());
+                let mut text = String::new();
+                for b in self.branches.iter().filter(|b| b.squashed && touches(b)) {
                     text.push_str(&format!(
                         "commit {}\n\ndiff --git a/{} b/{}\n+change\n",
                         fake_sha("squash"),
@@ -261,7 +289,7 @@ impl FakeGit {
                 }
                 ok(text)
             }
-            ["patch-id", "--stable"] => {
+            ["patch-id", "--verbatim"] => {
                 // One id per diff; the commit is the preceding `commit` line, zeros without one.
                 let mut commit = "0".repeat(40);
                 let mut out = String::new();
@@ -337,24 +365,22 @@ pub fn squash_check(name: &str) -> Vec<Vec<String>> {
     let full = format!("refs/heads/{name}");
     vec![
         strings(&["merge-base", "HEAD", &full]),
-        strings(&["diff", "--no-color", "--no-ext-diff", "--no-textconv", MERGE_BASE, &full]),
-        strings(&["patch-id", "--stable"]),
+        strings(&[&["diff"][..], &PLAIN_DIFF, &[MERGE_BASE, &full]].concat()),
+        strings(&["patch-id", "--verbatim"]),
     ]
 }
 
-/// Lists HEAD's patch ids since the merge base (once per merge base).
-pub fn head_patch_ids() -> Vec<Vec<String>> {
+/// Lists the patch ids of HEAD's commits since the merge base that touch `name`'s paths.
+pub fn head_patch_ids(name: &str) -> Vec<Vec<String>> {
+    let full = format!("refs/heads/{name}");
+    let range = format!("{MERGE_BASE}..HEAD");
+    let path = format!(":(literal){name}");
     vec![
-        strings(&[
-            "log",
-            "-p",
-            "--no-color",
-            "--no-ext-diff",
-            "--no-textconv",
-            "--format=commit%x20%H",
-            &format!("{MERGE_BASE}..HEAD"),
-        ]),
-        strings(&["patch-id", "--stable"]),
+        strings(&["diff", "--name-only", "-z", "--no-renames", "--ignore-submodules=none", MERGE_BASE, &full]),
+        strings(
+            &[&["log", "-p"][..], &PLAIN_DIFF, &["--full-diff", "--format=commit%x20%H", &range, "--", &path]].concat(),
+        ),
+        strings(&["patch-id", "--verbatim"]),
     ]
 }
 

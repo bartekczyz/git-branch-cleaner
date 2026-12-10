@@ -142,6 +142,12 @@ pub fn parse_patch_ids(stdout: &str) -> BTreeSet<String> {
         .collect()
 }
 
+/// Literal pathspecs (`:(literal)<path>`, no glob magic) for the NUL-separated paths
+/// of `git diff --name-only -z`.
+pub fn literal_pathspecs(stdout: &str) -> Vec<String> {
+    stdout.split('\0').filter(|p| !p.is_empty()).map(|p| format!(":(literal){p}")).collect()
+}
+
 /// The process exited with status 0.
 pub fn succeeded(out: &ProcessOutput) -> bool {
     out.status == Some(0)
@@ -353,6 +359,15 @@ mod tests {
         assert_eq!(ids.into_iter().collect::<Vec<_>>(), vec![a, b]);
         assert!(parse_patch_ids("").is_empty());
         assert!(parse_patch_ids("garbage line\n").is_empty());
+    }
+
+    #[test]
+    fn makes_literal_pathspecs() {
+        assert_eq!(
+            literal_pathspecs("a.txt\0dir/*.md\0with\nnewline\0"),
+            vec![":(literal)a.txt", ":(literal)dir/*.md", ":(literal)with\nnewline"]
+        );
+        assert!(literal_pathspecs("").is_empty());
     }
 
     #[test]

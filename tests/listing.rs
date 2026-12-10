@@ -41,7 +41,11 @@ fn lists_candidates_sorted_with_merged_ones_checked() {
     );
     assert_eq!(calls[2], vec!["worktree", "list", "--porcelain"], "in-worktree is checked out elsewhere");
     assert_eq!(calls[3], vec!["for-each-ref", "--no-merged=HEAD", "--format=%(refname)", "refs/heads"]);
-    assert_eq!(calls[4..], [squash_check("alpha"), head_patch_ids()].concat()[..], "only unmerged ones are checked");
+    assert_eq!(
+        calls[4..],
+        [squash_check("alpha"), head_patch_ids("alpha")].concat()[..],
+        "only unmerged ones are checked"
+    );
     assert!(host.process_runs().iter().all(|r| r.program == "git" && r.cwd.as_deref() == Some(ROOT)));
 }
 
@@ -273,25 +277,25 @@ fn a_reclaimed_instance_acts_on_the_restored_list() {
 fn a_failed_load_forgets_the_stored_list() {
     let (host, git) = install(sample());
     open(&mut BranchCleaner::default(), &host).unwrap();
-    assert!(host.storage().contains_key("session"));
+    assert!(host.storage().contains_key("session:/repo"));
 
     git.borrow_mut().unmerged_error = Some("fatal: boom".into());
     open(&mut BranchCleaner::default(), &host).unwrap();
 
-    assert!(!host.storage().contains_key("session"));
+    assert!(!host.storage().contains_key("session:/repo"));
     assert!(rows(&mut BranchCleaner::default(), &host).is_err());
 }
 
 #[test]
 fn an_unreadable_stored_list_shows_the_hint_and_is_dropped() {
     let (host, _git) = install(sample());
-    openidea_plugin::host::storage::set("session", "{not json").unwrap();
+    openidea_plugin::host::storage::set("session:/repo", "{not json").unwrap();
 
     assert_eq!(
         rows(&mut BranchCleaner::default(), &host),
         Err("Run \"Delete Old Branches...\" from the Git branches popup or the Tools menu to list branches.".into())
     );
-    assert!(!host.storage().contains_key("session"));
+    assert!(!host.storage().contains_key("session:/repo"));
 }
 
 #[test]
@@ -331,13 +335,15 @@ fn squash_merged_branches_are_checked() {
         git_calls(&host)[4..],
         [
             squash_check("alpha"),
-            head_patch_ids(),
+            head_patch_ids("alpha"),
             squash_check("no-change")[..2].to_vec(),
             squash_check("squashed"),
+            head_patch_ids("squashed"),
             squash_check("squashed-too"),
+            head_patch_ids("squashed-too"),
         ]
         .concat()[..],
-        "HEAD's patch ids are listed once per merge base; an empty diff needs no patch id"
+        "an empty diff needs no patch id"
     );
     assert!(host.notifications().is_empty());
     let task = &host.tasks()[0];
@@ -417,4 +423,33 @@ fn the_worktree_list_is_skipped_without_other_worktrees() {
     open(&mut BranchCleaner::default(), &host).unwrap();
 
     assert!(git_calls(&host).iter().all(|c| c[0] != "worktree"));
+}
+
+#[test]
+fn a_list_of_another_project_is_not_shown() {
+    let (host, _git) = install(sample());
+    let mut plugin = BranchCleaner::default();
+    open(&mut plugin, &host).unwrap();
+    let runs = host.process_runs().len();
+
+    // The same plugin, rendered in a window of another project.
+    host.set_project_root(Some("/other"));
+    host.set_vcs_repositories(vec![RepositoryInfo { root: "/other".into(), ..Default::default() }]);
+    let hint =
+        Err("Run \"Delete Old Branches...\" from the Git branches popup or the Tools menu to list branches.".into());
+
+    assert_eq!(rows(&mut BranchCleaner::default(), &host), hint, "after a reclaim");
+    assert_eq!(rows(&mut plugin, &host), hint, "in the same instance");
+    assert_eq!(host.process_runs().len(), runs, "no git runs");
+    assert!(host.storage().contains_key("session:/repo"), "project /repo keeps its list");
+}
+
+#[test]
+fn a_stored_list_of_a_repository_the_project_no_longer_has_is_not_shown() {
+    let (host, _git) = install(sample());
+    open(&mut BranchCleaner::default(), &host).unwrap();
+
+    host.set_vcs_repositories(vec![RepositoryInfo { root: "/repo/other".into(), ..Default::default() }]);
+
+    assert!(rows(&mut BranchCleaner::default(), &host).is_err());
 }

@@ -6,7 +6,7 @@ use crate::refs::{self, failure_message, succeeded};
 use crate::report::Outcome;
 use openidea_plugin::host::{self, Command};
 use openidea_plugin::{Error, ProcessOutput, Project, Task};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 
 /// git in one repository; runs as `git -C <root> …` in the project.
 pub struct Git<'a> {
@@ -42,9 +42,28 @@ impl<'a> Git<'a> {
     }
 }
 
-/// Plain `git diff` / `git log -p` output whatever the user's config says, so patch ids
-/// of both sides are computed alike.
-const PLAIN_DIFF: [&str; 3] = ["--no-color", "--no-ext-diff", "--no-textconv"];
+/// Options of `git diff` / `git log -p` in the squash check: plain, complete output
+/// whatever the user's config says, so patch ids of both sides are computed alike and
+/// every change counts — binary contents by their full blob ids, and submodule changes
+/// even with `diff.ignoreSubmodules` (an empty diff counts as merged).
+pub const PLAIN_DIFF: [&str; 7] = [
+    "--no-color",
+    "--no-ext-diff",
+    "--no-textconv",
+    "--binary",
+    "--full-index",
+    "--ignore-submodules=none",
+    "--submodule=short",
+];
+
+/// `git patch-id` mode of the squash check: `--verbatim` keeps whitespace, so a branch
+/// whose only difference is whitespace is not merged. git without it fails the check,
+/// which then answers "not merged".
+const PATCH_ID: [&str; 2] = ["patch-id", "--verbatim"];
+
+/// Most paths of a branch diff the squash check limits HEAD's log to; past it the log
+/// covers every path (and may exceed the output limit, which answers "not merged").
+const MAX_PATHSPECS: usize = 1000;
 
 /// Why the branch list could not be loaded.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -94,13 +113,13 @@ pub fn load(git: &Git, task: &Task) -> Result<Vec<BranchRow>, LoadError> {
     }
     let unmerged = refs::parse_ref_names(&unmerged.stdout).map_err(LoadError::Failed)?;
     let suspects: Vec<&String> = names.iter().filter(|n| unmerged.contains(*n)).collect();
-    let (mut squashed, mut head_ids) = (BTreeSet::new(), BTreeMap::new());
+    let mut squashed = BTreeSet::new();
     for (i, name) in suspects.iter().enumerate() {
         if task.is_cancelled() {
             return Err(LoadError::Host(Error::Cancelled));
         }
         task.report(i as u32, Some(suspects.len() as u32), Some(name));
-        if is_squash_merged(git, name, &mut head_ids)? {
+        if is_squash_merged(git, name)? {
             squashed.insert((*name).clone());
         }
     }
@@ -118,12 +137,13 @@ fn prunable_worktrees(git: &Git, branches: &[refs::LocalBranch]) -> Result<BTree
 }
 
 /// `git worktree prune`: forgets worktrees whose folder is gone, so their branches can
-/// be deleted. `Err` is what to tell the user.
-pub fn prune_worktrees(git: &Git) -> Result<(), String> {
+/// be deleted. `Ok(Some(_))` is a failure to tell the user; `Err` only a cancel.
+pub fn prune_worktrees(git: &Git) -> Result<Option<String>, Error> {
     match git.run(&["worktree", "prune"]) {
-        Ok(out) if succeeded(&out) => Ok(()),
-        Ok(out) => Err(failure_message(&out)),
-        Err(e) => Err(e.to_string()),
+        Ok(out) if succeeded(&out) => Ok(None),
+        Ok(out) => Ok(Some(failure_message(&out))),
+        Err(Error::Cancelled) => Err(Error::Cancelled),
+        Err(e) => Ok(Some(e.to_string())),
     }
 }
 
@@ -138,12 +158,8 @@ fn step(task: &Task, done: u32) -> Result<(), LoadError> {
 /// Whether the changes of `name`, which HEAD does not reach, are on HEAD anyway: its
 /// diff from the merge base has the patch id of a HEAD commit since that base (a squash
 /// merge), or is empty. Read-only; any failure answers `false` (the branch stays
-/// unchecked and deleting it asks first). `head_ids` caches HEAD's patch ids per base.
-fn is_squash_merged(
-    git: &Git,
-    name: &str,
-    head_ids: &mut BTreeMap<String, Option<BTreeSet<String>>>,
-) -> Result<bool, Error> {
+/// unchecked and deleting it asks first).
+fn is_squash_merged(git: &Git, name: &str) -> Result<bool, Error> {
     let full = format!("refs/heads/{name}");
     let Some(base) = git.output(&["merge-base", "HEAD", &full], None)? else { return Ok(false) };
     let base = base.trim().to_owned();
@@ -155,28 +171,34 @@ fn is_squash_merged(
     if diff.is_empty() {
         return Ok(true);
     }
-    let Some(id) = git.output(&["patch-id", "--stable"], Some(&diff))?.as_deref().and_then(refs::parse_patch_id) else {
+    let Some(id) = git.output(&PATCH_ID, Some(&diff))?.as_deref().and_then(refs::parse_patch_id) else {
         return Ok(false);
     };
-    if !head_ids.contains_key(&base) {
-        let ids = head_patch_ids(git, &base)?;
-        head_ids.insert(base.clone(), ids);
-    }
-    Ok(head_ids[&base].as_ref().is_some_and(|ids| ids.contains(&id)))
+    Ok(head_patch_ids(git, &base, &full)?.is_some_and(|ids| ids.contains(&id)))
 }
 
-/// Patch ids of HEAD's commits since `base`; `None` when git fails.
-fn head_patch_ids(git: &Git, base: &str) -> Result<Option<BTreeSet<String>>, Error> {
+/// Patch ids of HEAD's commits since `base` that touch a path `branch` changes (whole
+/// commits: `--full-diff`; only they can match, and the rest of the log can be far over
+/// the output limit). `None` when git fails.
+fn head_patch_ids(git: &Git, base: &str, branch: &str) -> Result<Option<BTreeSet<String>>, Error> {
+    let names_args = ["diff", "--name-only", "-z", "--no-renames", "--ignore-submodules=none", base, branch];
+    let Some(names) = git.output(&names_args, None)? else { return Ok(None) };
+    let pathspecs = refs::literal_pathspecs(&names);
     let range = format!("{base}..HEAD");
-    let log_args = [&["log", "-p"][..], &PLAIN_DIFF, &["--format=commit%x20%H", &range]].concat();
+    let mut log_args = [&["log", "-p"][..], &PLAIN_DIFF, &["--full-diff", "--format=commit%x20%H", &range]].concat();
+    if !pathspecs.is_empty() && pathspecs.len() <= MAX_PATHSPECS {
+        log_args.push("--");
+        log_args.extend(pathspecs.iter().map(String::as_str));
+    }
     let Some(log) = git.output(&log_args, None)? else { return Ok(None) };
-    let ids = git.output(&["patch-id", "--stable"], Some(&log))?;
+    let ids = git.output(&PATCH_ID, Some(&log))?;
     Ok(ids.as_deref().map(refs::parse_patch_ids))
 }
 
-/// Deletes one branch: `git branch -d`; when git refuses, a `squashed` branch (see
-/// [`crate::model::Merged::Squashed`]) is deleted with `git branch -D` right away, any
-/// other one only when it is not merged into HEAD and the user confirms.
+/// Deletes one branch: `git branch -d`; when git refuses, a branch listed as `squashed`
+/// (see [`crate::model::Merged::Squashed`]) that the squash check, run again now, still
+/// finds merged is deleted with `git branch -D` right away; any other one only when it
+/// is not merged into HEAD and the user confirms.
 pub fn delete_branch(git: &Git, name: &str, squashed: bool) -> Result<Outcome, Error> {
     let full = format!("refs/heads/{name}");
     let failed = |reason: String| Outcome::Failed { name: name.to_owned(), reason };
@@ -189,7 +211,8 @@ pub fn delete_branch(git: &Git, name: &str, squashed: bool) -> Result<Outcome, E
     if succeeded(&safe) {
         return Ok(Outcome::Deleted { name: name.to_owned(), sha, forced: false });
     }
-    if squashed {
+    // The list may be old (it outlives the instance): trust only a fresh check.
+    if squashed && is_squash_merged(git, name)? {
         // Merged by a squash merge: `-d` cannot see that, but nothing is lost.
         let forced = git.run(&["branch", "-D", name])?;
         return Ok(if succeeded(&forced) {

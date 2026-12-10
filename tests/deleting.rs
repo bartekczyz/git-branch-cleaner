@@ -176,21 +176,72 @@ fn a_squash_merged_branch_is_deleted_without_asking() {
     assert_eq!(rows(&mut plugin, &host), Ok(vec![row("alpha", false), row("squashed", true)]));
     // No scripted answer: a confirmation would be declined.
 
+    let before = host.process_runs().len();
+
     press(&mut plugin, &host, "delete");
 
     assert_eq!(
-        deleting_calls(&host),
-        calls(&[
-            &["rev-parse", "--verify", "--quiet", "refs/heads/squashed"],
-            &["branch", "-d", "squashed"],
-            &["branch", "-D", "squashed"],
-        ])
+        batch_calls(&host, before),
+        [
+            calls(&[&["rev-parse", "--verify", "--quiet", "refs/heads/squashed"], &["branch", "-d", "squashed"]]),
+            squash_check("squashed"),
+            head_patch_ids("squashed"),
+            calls(&[&["branch", "-D", "squashed"]]),
+        ]
+        .concat(),
+        "re-checked against the repository as it is now"
     );
     assert_eq!(host.notifications()[0].body, "Deleted 1 branch: squashed");
     assert!(
         host.notifications_with_actions()[0].actions[0].argument.as_deref().unwrap().contains(&fake_sha("squashed"))
     );
     assert!(git.borrow().branches.iter().all(|b| b.name != "squashed"));
+}
+
+/// git calls of the delete batch started after `before` runs (up to the reload).
+fn batch_calls(host: &MockHost, before: usize) -> Vec<Vec<String>> {
+    git_calls(host)[before..].iter().take_while(|c| c[0] != "version").cloned().collect()
+}
+
+#[test]
+fn a_branch_no_longer_squash_merged_asks_before_forcing() {
+    let mut git = sample();
+    git.branches.retain(|b| b.name != "gone" && b.name != "zeta");
+    git.branches.push(branch("squashed").squashed());
+    let (host, git, mut plugin) = opened(git);
+    assert_eq!(rows(&mut plugin, &host), Ok(vec![row("alpha", false), row("squashed", true)]));
+    // Since the list was loaded, the branch got a commit HEAD does not have.
+    git.borrow_mut().branches.iter_mut().find(|b| b.name == "squashed").unwrap().squashed = false;
+    let before = host.process_runs().len();
+    // No scripted answer: the confirmation is declined.
+
+    press(&mut plugin, &host, "delete");
+
+    assert_eq!(
+        batch_calls(&host, before),
+        [
+            calls(&[&["rev-parse", "--verify", "--quiet", "refs/heads/squashed"], &["branch", "-d", "squashed"]]),
+            squash_check("squashed"),
+            head_patch_ids("squashed"),
+            calls(&[&["merge-base", "--is-ancestor", "refs/heads/squashed", "HEAD"]]),
+        ]
+        .concat()
+    );
+    assert_eq!(host.notifications()[0].body, "Kept 1 branch not fully merged: squashed");
+    assert!(git.borrow().branches.iter().any(|b| b.name == "squashed"));
+}
+
+#[test]
+fn a_cancelled_prune_deletes_nothing() {
+    let (host, git, mut plugin) = opened(FakeGit { prune_cancelled: true, ..with_stale_worktrees() });
+
+    press(&mut plugin, &host, "delete");
+
+    assert_eq!(deleting_calls(&host), calls(&[&["worktree", "prune"]]));
+    let notes = host.notifications();
+    assert_eq!(notes.len(), 1, "{notes:?}");
+    assert_eq!(notes[0].body, "Cancelled; 4 branches not processed.");
+    assert_eq!(git.borrow().branches.len(), 8);
 }
 
 fn with_stale_worktrees() -> FakeGit {

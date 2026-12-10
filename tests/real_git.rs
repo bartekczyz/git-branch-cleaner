@@ -1,8 +1,9 @@
 //! Checks the git formats and parsing against the real git on this machine, in a
 //! throw-away repository. Skipped when git is not installed.
 
+use git_branch_cleaner::git::PLAIN_DIFF;
 use git_branch_cleaner::refs::{
-    BRANCH_FORMAT, REFNAME_FORMAT, candidate_names, parse_branches, parse_patch_id, parse_patch_ids,
+    BRANCH_FORMAT, REFNAME_FORMAT, candidate_names, literal_pathspecs, parse_branches, parse_patch_id, parse_patch_ids,
     parse_prunable_worktrees, parse_ref_names,
 };
 use std::collections::BTreeSet;
@@ -138,23 +139,26 @@ fn formats_and_parsing_match_real_git() {
     std::fs::remove_dir_all(&base).ok();
 }
 
-/// The squash-merge check of `git::load`, step by step: `true` when the branch's diff
-/// from its merge base has the patch id of a HEAD commit since that base.
+/// The squash-merge check of `git::load` (same options), step by step: `true` when the
+/// branch's diff from its merge base has the patch id of a HEAD commit since that base.
 fn squash_merged(repo: &Path, name: &str) -> bool {
     let full = format!("refs/heads/{name}");
     let base = stdout(git(repo, &["merge-base", "HEAD", &full]));
     let base = base.trim();
-    let diff = stdout(git(repo, &["diff", "--no-color", "--no-ext-diff", "--no-textconv", base, &full]));
+    let diff = stdout(git(repo, &[&["diff"][..], &PLAIN_DIFF, &[base, &full]].concat()));
     if diff.is_empty() {
         return true;
     }
-    let id = parse_patch_id(&stdout(git_input(repo, &["patch-id", "--stable"], &diff))).expect("a patch id");
+    let id = parse_patch_id(&stdout(git_input(repo, &["patch-id", "--verbatim"], &diff))).expect("a patch id");
+    let names =
+        stdout(git(repo, &["diff", "--name-only", "-z", "--no-renames", "--ignore-submodules=none", base, &full]));
     let range = format!("{base}..HEAD");
-    let log = stdout(git(
-        repo,
-        &["log", "-p", "--no-color", "--no-ext-diff", "--no-textconv", "--format=commit%x20%H", &range],
-    ));
-    parse_patch_ids(&stdout(git_input(repo, &["patch-id", "--stable"], &log))).contains(&id)
+    let mut log_args =
+        [&["log", "-p"][..], &PLAIN_DIFF, &["--full-diff", "--format=commit%x20%H", &range, "--"]].concat();
+    let pathspecs = literal_pathspecs(&names);
+    log_args.extend(pathspecs.iter().map(String::as_str));
+    let log = stdout(git(repo, &log_args));
+    parse_patch_ids(&stdout(git_input(repo, &["patch-id", "--verbatim"], &log))).contains(&id)
 }
 
 #[test]
@@ -197,9 +201,37 @@ fn squash_merges_are_detected_with_real_git() {
     ok(&repo, &["rm", "-q", "e.txt"]);
     ok(&repo, &["commit", "-q", "-m", "remove"]);
     ok(&repo, &["checkout", "-q", "main"]);
+    // `indented`: squash-merged, then only its indentation changed on the branch.
+    ok(&repo, &["checkout", "-q", "-b", "indented", "main"]);
+    write("f.py", "if x:\n  z = 3\n");
+    ok(&repo, &["add", "."]);
+    ok(&repo, &["commit", "-q", "-m", "f"]);
+    ok(&repo, &["checkout", "-q", "main"]);
+    ok(&repo, &["merge", "-q", "--squash", "indented"]);
+    ok(&repo, &["commit", "-q", "-m", "squash f"]);
+    ok(&repo, &["checkout", "-q", "indented"]);
+    write("f.py", "if x:\n    z = 3\n");
+    ok(&repo, &["commit", "-q", "-am", "indent"]);
+    // `image`: squash-merged, then its binary file changed on the branch.
+    ok(&repo, &["checkout", "-q", "-b", "image", "main"]);
+    std::fs::write(repo.join("g.bin"), [0u8, 1, 2, 3]).unwrap();
+    ok(&repo, &["add", "."]);
+    ok(&repo, &["commit", "-q", "-m", "g"]);
+    ok(&repo, &["checkout", "-q", "main"]);
+    ok(&repo, &["merge", "-q", "--squash", "image"]);
+    ok(&repo, &["commit", "-q", "-m", "squash g"]);
+    ok(&repo, &["checkout", "-q", "image"]);
+    std::fs::write(repo.join("g.bin"), [0u8, 9, 9, 3]).unwrap();
+    ok(&repo, &["commit", "-q", "-am", "new image"]);
+    ok(&repo, &["checkout", "-q", "main"]);
 
     let unmerged = parse_ref_names(&ok(&repo, &["for-each-ref", "--no-merged=HEAD", REFNAME_FORMAT, "refs/heads"]));
-    assert_eq!(unmerged.unwrap().into_iter().collect::<Vec<_>>(), vec!["pending", "reverted", "squashed"]);
+    assert_eq!(
+        unmerged.unwrap().into_iter().collect::<Vec<_>>(),
+        vec!["image", "indented", "pending", "reverted", "squashed"]
+    );
+    assert!(!squash_merged(&repo, "indented"), "a whitespace-only change is a change");
+    assert!(!squash_merged(&repo, "image"), "a binary change is a change");
     assert!(squash_merged(&repo, "squashed"));
     assert!(squash_merged(&repo, "reverted"), "no net change");
     assert!(!squash_merged(&repo, "pending"));

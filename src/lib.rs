@@ -23,14 +23,17 @@ use openidea_plugin::{
 pub const VIEW: &str = "branches";
 pub const COMMAND_DELETE_OLD_BRANCHES: &str = "delete-old-branches";
 pub const COMMAND_RESTORE_BRANCHES: &str = "restore-branches";
-/// Storage key of the shown list, which outlives an idle instance.
-pub const SESSION_KEY: &str = "session";
+/// Storage key prefix of a project's list (followed by the project root): the list
+/// outlives an idle instance.
+pub const SESSION_KEY_PREFIX: &str = "session:";
 
 #[derive(Default)]
 pub struct BranchCleaner {
-    /// The loaded list, mirrored in storage under [`SESSION_KEY`]: the host reclaims an
-    /// idle instance, and the next one reads it back (see [`Self::session`]).
+    /// The loaded list, mirrored in storage per project: the host reclaims an idle
+    /// instance, and the next one reads it back (see [`Self::session`]).
     session: Option<Session>,
+    /// Root of the project `session` belongs to.
+    project: Option<String>,
 }
 
 impl Plugin for BranchCleaner {
@@ -44,11 +47,11 @@ impl Plugin for BranchCleaner {
 }
 
 impl Views for BranchCleaner {
-    fn render(&mut self, view: &str, _viewport: Option<Viewport>, _ctx: &Invocation) -> Result<View, Error> {
+    fn render(&mut self, view: &str, _viewport: Option<Viewport>, ctx: &Invocation) -> Result<View, Error> {
         if view != VIEW {
             return Err(Error::NotFound(view.into()));
         }
-        Ok(ui::render(self.session().map(|s| &*s)))
+        Ok(ui::render(self.session(ctx).map(|s| &*s)))
     }
 
     fn handle(&mut self, view: &str, event: ViewEvent, ctx: &Invocation) -> Result<(), Error> {
@@ -57,14 +60,14 @@ impl Views for BranchCleaner {
         }
         let result = match event {
             ViewEvent::Field(key, value) => {
-                if let (Some(session), Some(index)) = (self.session(), parse_row_key(&key)) {
+                if let (Some(session), Some(index)) = (self.session(ctx), parse_row_key(&key)) {
                     set_checked(&mut session.rows, index, value == "true");
                     self.save();
                 }
                 Ok(())
             }
             ViewEvent::Button(id) if id == ui::BUTTON_TOGGLE_ALL => {
-                if let Some(session) = self.session() {
+                if let Some(session) = self.session(ctx) {
                     toggle_all(&mut session.rows);
                     self.save();
                 }
@@ -80,27 +83,33 @@ impl Views for BranchCleaner {
 }
 
 impl BranchCleaner {
-    /// The shown list; after an idle reclaim, read back from storage. A stored value
-    /// that cannot be read is dropped and counts as no list.
-    fn session(&mut self) -> Option<&mut Session> {
-        if self.session.is_none() {
-            self.session = stored_session();
+    /// The list shown in `ctx`'s project; after an idle reclaim or in another project's
+    /// window, read back from that project's storage (see [`stored_session`]).
+    fn session(&mut self, ctx: &Invocation) -> Option<&mut Session> {
+        let project = ctx.project();
+        let project_root = project.as_ref().and_then(|p| p.root().ok());
+        if self.session.is_none() || self.project != project_root {
+            self.session = project.as_ref().zip(project_root.as_deref()).and_then(|(p, r)| stored_session(ctx, p, r));
+            self.project = project_root;
         }
         self.session.as_mut()
     }
 
-    /// Replaces the shown list and stores it.
-    fn set_session(&mut self, session: Option<Session>) {
+    /// Replaces the list shown in `project` and stores it.
+    fn set_session(&mut self, project: &Project, session: Option<Session>) {
         self.session = session;
+        self.project = project.root().ok();
         self.save();
     }
 
-    /// Mirrors the shown list into storage. Best effort: without storage the list
-    /// only lives as long as this instance.
+    /// Mirrors the shown list into its project's storage. Best effort: without storage
+    /// the list only lives as long as this instance.
     fn save(&self) {
+        let Some(project_root) = &self.project else { return };
+        let key = session_key(project_root);
         let _ = match &self.session {
-            Some(session) => host::storage::set(SESSION_KEY, &encode_session(session)),
-            None => host::storage::delete(SESSION_KEY),
+            Some(session) => host::storage::set(&key, &encode_session(session)),
+            None => host::storage::delete(&key),
         };
     }
 
@@ -123,7 +132,7 @@ impl BranchCleaner {
 
     /// Reloads the shown repository, or the one in context when nothing is shown.
     fn refresh(&mut self, ctx: &Invocation) -> Result<(), Error> {
-        let target = match self.session() {
+        let target = match self.session(ctx) {
             Some(session) => {
                 let root = session.root.clone();
                 Some((window_project(ctx)?, root))
@@ -141,11 +150,11 @@ impl BranchCleaner {
         drop(task);
         match result {
             Ok(rows) => {
-                self.set_session(Some(Session { root, rows }));
+                self.set_session(project, Some(Session { root, rows }));
                 Ok(())
             }
             Err(e) => {
-                self.set_session(None);
+                self.set_session(project, None);
                 report_load_error(e)
             }
         }
@@ -153,7 +162,7 @@ impl BranchCleaner {
 
     /// "Delete selected": deletes the checked branches, reports, reloads.
     fn delete_selected(&mut self, ctx: &Invocation) -> Result<(), Error> {
-        let Some(session) = self.session() else { return Ok(()) };
+        let Some(session) = self.session(ctx) else { return Ok(()) };
         let names = checked_names(&session.rows);
         if names.is_empty() {
             return Ok(());
@@ -165,17 +174,20 @@ impl BranchCleaner {
         let git = Git::new(&project, &root);
         let task = host::begin_task(DELETING_TASK, true);
         // Once for the batch: `git branch -d` refuses a branch of a missing worktree.
-        let pruned = if prune { git::prune_worktrees(&git) } else { Ok(()) };
+        let pruned = if prune { git::prune_worktrees(&git) } else { Ok(None) };
         let total = names.len() as u32;
-        let (outcomes, not_processed) = run_batch(
-            &names,
-            || task.is_cancelled(),
-            |i, name| task.report(i as u32, Some(total), Some(name)),
-            |name| git::delete_branch(&git, name, squashed.contains(name)),
-        );
+        let (outcomes, not_processed) = match pruned {
+            Err(_) => (Vec::new(), names.len()), // cancelled
+            Ok(_) => run_batch(
+                &names,
+                || task.is_cancelled(),
+                |i, name| task.report(i as u32, Some(total), Some(name)),
+                |name| git::delete_branch(&git, name, squashed.contains(name)),
+            ),
+        };
         drop(task);
         let mut summary = summarize(&outcomes, not_processed);
-        if let Err(reason) = pruned {
+        if let Ok(Some(reason)) = pruned {
             summary.prepend_error(format!("git worktree prune: {reason}"));
         }
         let notified = notify_deleted(&summary, &root);
@@ -229,21 +241,29 @@ impl BranchCleaner {
         if let Some(body) = error {
             host::notify(NotificationLevel::Error, RESTORE_FAILED_TITLE, &body);
         }
-        if self.session().is_some_and(|s| s.root == plan.root) {
+        if self.session(ctx).is_some_and(|s| s.root == plan.root) {
             self.load(&project, plan.root)?;
         }
         if cancelled { Err(Error::Cancelled) } else { Ok(()) }
     }
 }
 
-/// The list kept in storage by [`BranchCleaner::save`]; an unreadable one is deleted.
-fn stored_session() -> Option<Session> {
-    let text = host::storage::get(SESSION_KEY).ok()??;
-    let session = decode_session(&text);
-    if session.is_none() {
-        let _ = host::storage::delete(SESSION_KEY);
-    }
-    session
+fn session_key(project_root: &str) -> String {
+    format!("{SESSION_KEY_PREFIX}{project_root}")
+}
+
+/// The list [`BranchCleaner::save`] kept for `project`, if its repository is still one
+/// of the project's (as [`resolve`] finds them). An unreadable one is deleted.
+fn stored_session(ctx: &Invocation, project: &Project, project_root: &str) -> Option<Session> {
+    let key = session_key(project_root);
+    let text = host::storage::get(&key).ok()??;
+    let Some(session) = decode_session(&text) else {
+        let _ = host::storage::delete(&key);
+        return None;
+    };
+    let in_git_menu = ctx.git_action_context().is_some_and(|g| g.repositories.contains(&session.root));
+    let in_project = || project.vcs_roots().is_ok_and(|roots| roots.contains(&session.root));
+    (in_git_menu || in_project()).then_some(session)
 }
 
 /// The window's project and the repository to clean, `None` when there is none.
