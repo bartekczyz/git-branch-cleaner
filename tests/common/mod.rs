@@ -171,7 +171,7 @@ impl FakeGit {
 
 /// A mock IDE whose project `/repo` is one git repository answered by `git`.
 pub fn install(git: FakeGit) -> (MockHost, Rc<RefCell<FakeGit>>) {
-    let host = MockHost::install().with_capabilities(&["project.read", "vcs.read", "process:git"]);
+    let host = MockHost::install().with_capabilities(&["project.read", "vcs.read", "process:git", "storage"]);
     host.set_project_root(Some(ROOT));
     host.set_vcs_repositories(vec![RepositoryInfo { root: ROOT.into(), ..Default::default() }]);
     let git = Rc::new(RefCell::new(git));

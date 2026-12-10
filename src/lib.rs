@@ -10,7 +10,9 @@ pub mod ui;
 
 use crate::git::{Git, LoadError};
 use crate::messages::*;
-use crate::model::{Session, checked_names, parse_row_key, select_repository, set_checked, toggle_all};
+use crate::model::{
+    Session, checked_names, decode_session, encode_session, parse_row_key, select_repository, set_checked, toggle_all,
+};
 use crate::report::{RestorePlan, Summary, decode_restore, encode_restore, run_batch, summarize, summarize_restore};
 use openidea_plugin::views::{View, ViewEvent, Viewport, Views};
 use openidea_plugin::{
@@ -20,10 +22,13 @@ use openidea_plugin::{
 pub const VIEW: &str = "branches";
 pub const COMMAND_DELETE_OLD_BRANCHES: &str = "delete-old-branches";
 pub const COMMAND_RESTORE_BRANCHES: &str = "restore-branches";
+/// Storage key of the shown list, which outlives an idle instance.
+pub const SESSION_KEY: &str = "session";
 
 #[derive(Default)]
 pub struct BranchCleaner {
-    /// The loaded list; lost when the instance is reclaimed (the view then shows a hint).
+    /// The loaded list, mirrored in storage under [`SESSION_KEY`]: the host reclaims an
+    /// idle instance, and the next one reads it back (see [`Self::session`]).
     session: Option<Session>,
 }
 
@@ -42,7 +47,7 @@ impl Views for BranchCleaner {
         if view != VIEW {
             return Err(Error::NotFound(view.into()));
         }
-        Ok(ui::render(self.session.as_ref()))
+        Ok(ui::render(self.session().map(|s| &*s)))
     }
 
     fn handle(&mut self, view: &str, event: ViewEvent, ctx: &Invocation) -> Result<(), Error> {
@@ -51,14 +56,16 @@ impl Views for BranchCleaner {
         }
         let result = match event {
             ViewEvent::Field(key, value) => {
-                if let (Some(session), Some(index)) = (self.session.as_mut(), parse_row_key(&key)) {
+                if let (Some(session), Some(index)) = (self.session(), parse_row_key(&key)) {
                     set_checked(&mut session.rows, index, value == "true");
+                    self.save();
                 }
                 Ok(())
             }
             ViewEvent::Button(id) if id == ui::BUTTON_TOGGLE_ALL => {
-                if let Some(session) = self.session.as_mut() {
+                if let Some(session) = self.session() {
                     toggle_all(&mut session.rows);
+                    self.save();
                 }
                 Ok(())
             }
@@ -72,6 +79,30 @@ impl Views for BranchCleaner {
 }
 
 impl BranchCleaner {
+    /// The shown list; after an idle reclaim, read back from storage. A stored value
+    /// that cannot be read is dropped and counts as no list.
+    fn session(&mut self) -> Option<&mut Session> {
+        if self.session.is_none() {
+            self.session = stored_session();
+        }
+        self.session.as_mut()
+    }
+
+    /// Replaces the shown list and stores it.
+    fn set_session(&mut self, session: Option<Session>) {
+        self.session = session;
+        self.save();
+    }
+
+    /// Mirrors the shown list into storage. Best effort: without storage the list
+    /// only lives as long as this instance.
+    fn save(&self) {
+        let _ = match &self.session {
+            Some(session) => host::storage::set(SESSION_KEY, &encode_session(session)),
+            None => host::storage::delete(SESSION_KEY),
+        };
+    }
+
     /// "Delete Old Branches...": load the list of the repository in context and show it.
     /// Always refreshes the view, whatever happened (a failed load clears the list).
     fn open(&mut self, ctx: &Invocation) -> Result<(), Error> {
@@ -91,8 +122,11 @@ impl BranchCleaner {
 
     /// Reloads the shown repository, or the one in context when nothing is shown.
     fn refresh(&mut self, ctx: &Invocation) -> Result<(), Error> {
-        let target = match &self.session {
-            Some(session) => Some((window_project(ctx)?, session.root.clone())),
+        let target = match self.session() {
+            Some(session) => {
+                let root = session.root.clone();
+                Some((window_project(ctx)?, root))
+            }
             None => resolve(ctx)?,
         };
         let Some((project, root)) = target else { return report_no_repository() };
@@ -106,11 +140,11 @@ impl BranchCleaner {
         drop(task);
         match result {
             Ok(rows) => {
-                self.session = Some(Session { root, rows });
+                self.set_session(Some(Session { root, rows }));
                 Ok(())
             }
             Err(e) => {
-                self.session = None;
+                self.set_session(None);
                 report_load_error(e)
             }
         }
@@ -118,7 +152,7 @@ impl BranchCleaner {
 
     /// "Delete selected": deletes the checked branches, reports, reloads.
     fn delete_selected(&mut self, ctx: &Invocation) -> Result<(), Error> {
-        let Some(session) = &self.session else { return Ok(()) };
+        let Some(session) = self.session() else { return Ok(()) };
         let names = checked_names(&session.rows);
         if names.is_empty() {
             return Ok(());
@@ -186,11 +220,21 @@ impl BranchCleaner {
         if let Some(body) = error {
             host::notify(NotificationLevel::Error, RESTORE_FAILED_TITLE, &body);
         }
-        if self.session.as_ref().is_some_and(|s| s.root == plan.root) {
+        if self.session().is_some_and(|s| s.root == plan.root) {
             self.load(&project, plan.root)?;
         }
         if cancelled { Err(Error::Cancelled) } else { Ok(()) }
     }
+}
+
+/// The list kept in storage by [`BranchCleaner::save`]; an unreadable one is deleted.
+fn stored_session() -> Option<Session> {
+    let text = host::storage::get(SESSION_KEY).ok()??;
+    let session = decode_session(&text);
+    if session.is_none() {
+        let _ = host::storage::delete(SESSION_KEY);
+    }
+    session
 }
 
 /// The window's project and the repository to clean, `None` when there is none.
@@ -265,7 +309,7 @@ mod tests {
 
     #[test]
     fn reloads_after_deleting_even_when_the_report_failed() {
-        let host = MockHost::install().with_capabilities(&["project.read", "process:git"]);
+        let host = MockHost::install().with_capabilities(&["project.read", "process:git", "storage"]);
         host.set_project_root(Some("/repo"));
         host.on_process("git", |args, _| {
             let stdout = if args.last().is_some_and(|a| a == "version") { "git version 2.54.0\n" } else { "" };

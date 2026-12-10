@@ -2,10 +2,11 @@
 //! Pure: no host calls.
 
 use crate::messages::{SELECT_ALL, SELECT_NONE};
+use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 
 /// One branch offered for deletion.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BranchRow {
     pub name: String,
     /// Fully merged into HEAD (not listed by `--no-merged=HEAD`).
@@ -14,10 +15,20 @@ pub struct BranchRow {
 }
 
 /// A loaded branch list of one repository.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Session {
     pub root: String,
     pub rows: Vec<BranchRow>,
+}
+
+/// The session as text for the plugin's storage.
+pub fn encode_session(session: &Session) -> String {
+    serde_json::to_string(session).expect("a session always serializes")
+}
+
+/// A session read back from [`encode_session`] text; `None` when it is unreadable.
+pub fn decode_session(text: &str) -> Option<Session> {
+    serde_json::from_str(text).ok()
 }
 
 /// Rows for `names`, sorted and de-duplicated; merged ones start checked.
@@ -170,6 +181,22 @@ mod tests {
         assert_eq!(parse_row_key("row:7"), Some(7));
         assert_eq!(parse_row_key("row:x"), None);
         assert_eq!(parse_row_key("header"), None);
+    }
+
+    #[test]
+    fn sessions_round_trip_through_storage_text() {
+        let session = Session { root: "/repo".into(), rows: vec![row("a", true, false), row("b/ü", false, true)] };
+        assert_eq!(decode_session(&encode_session(&session)), Some(session));
+        let empty = Session { root: "/r".into(), rows: vec![] };
+        assert_eq!(decode_session(&encode_session(&empty)), Some(empty));
+    }
+
+    #[test]
+    fn unreadable_session_text_is_no_session() {
+        assert_eq!(decode_session(""), None);
+        assert_eq!(decode_session("{not json"), None);
+        assert_eq!(decode_session(r#"{"root":"/r"}"#), None);
+        assert_eq!(decode_session(r#"{"root":"/r","rows":[{"name":"a"}]}"#), None);
     }
 
     #[test]

@@ -13,6 +13,8 @@ Usage
    - Deletion runs as a cancellable background task; a notification lists what was deleted, kept or failed.
 4. **Restore** in that notification re-creates the deleted branches at the commits they pointed to.
 
+The list and your selection are kept in the plugin's storage, so they are still there after the IDE unloads the idle plugin; press **Refresh** to re-read the repository.
+
 Which repository: from the Git branches popup, the popup's repository; otherwise the only repository of the project, else the one containing the selected file or the active editor, else the one containing the project root (the same rules choose when the popup offers several).
 
 Requirements: OpenIDEA 0.1.59 or newer (plugin API 1.22) and git 2.23 or newer.
@@ -25,6 +27,7 @@ Permissions
 | `project.read` | Finds the project's root folder to pick the repository. |
 | `vcs.read` | Lists the project's Git repositories and the repository chosen in the Git menu. |
 | `process:git` (high risk) | Runs `git` to list branches, check which are merged into HEAD, delete the ones you select and restore them. |
+| `storage` | Remembers the shown branch list and your selection while the plugin is idle. |
 
 Development
 -----------

@@ -123,7 +123,7 @@ fn shows_a_hint_before_anything_is_loaded() {
 
 #[test]
 fn missing_git_is_reported() {
-    let host = MockHost::install().with_capabilities(&["project.read", "vcs.read", "process:git"]);
+    let host = MockHost::install().with_capabilities(&["project.read", "vcs.read", "process:git", "storage"]);
     host.set_project_root(Some(ROOT));
     host.set_vcs_repositories(vec![RepositoryInfo { root: ROOT.into(), ..Default::default() }]);
     host.on_process("git", |_, _| Err(Error::Failed("No such file or directory".into())));
@@ -179,7 +179,7 @@ fn a_failing_merge_check_fails_closed() {
 #[test]
 fn a_denied_git_grant_is_returned() {
     let (host, _git) = install(sample());
-    let host = host.with_capabilities(&["project.read", "vcs.read"]);
+    let host = host.with_capabilities(&["project.read", "vcs.read", "storage"]);
     let mut plugin = BranchCleaner::default();
 
     assert_eq!(open(&mut plugin, &host), Err(Error::Denied("process:git".into())));
@@ -228,10 +228,79 @@ fn a_host_error_clears_the_shown_list_and_refreshes_the_view() {
     let (host, _git) = install(sample());
     let mut plugin = BranchCleaner::default();
     open(&mut plugin, &host).unwrap();
-    let host = host.with_capabilities(&["project.read", "vcs.read"]);
+    let host = host.with_capabilities(&["project.read", "vcs.read", "storage"]);
 
     assert_eq!(open(&mut plugin, &host), Err(Error::Denied("process:git".into())));
 
     assert_eq!(host.refreshed_views(), vec![VIEW, VIEW]);
     assert!(rows(&mut plugin, &host).is_err(), "the stale list is gone");
+}
+
+#[test]
+fn the_list_survives_an_idle_reclaim() {
+    let (host, _git) = install(sample());
+    let mut plugin = BranchCleaner::default();
+    open(&mut plugin, &host).unwrap();
+    plugin.handle(VIEW, ViewEvent::Field("row:0".into(), "true".into()), &host.invocation()).unwrap();
+    plugin.handle(VIEW, ViewEvent::Field("row:2".into(), "false".into()), &host.invocation()).unwrap();
+    let runs = host.process_runs().len();
+
+    // The host reclaimed the idle instance; the next render gets a fresh one.
+    let mut fresh = BranchCleaner::default();
+
+    assert_eq!(rows(&mut fresh, &host), Ok(vec![row("alpha", true), row("gone", true), row("zeta", false)]));
+    let view = fresh.render(VIEW, None, &host.invocation()).unwrap();
+    assert_eq!(view.status.as_deref(), Some("2 of 3 selected · /repo"));
+    assert_eq!(host.process_runs().len(), runs, "restoring runs no git");
+}
+
+#[test]
+fn a_reclaimed_instance_acts_on_the_restored_list() {
+    let (host, _git) = install(sample());
+    open(&mut BranchCleaner::default(), &host).unwrap();
+
+    let mut fresh = BranchCleaner::default();
+    fresh.handle(VIEW, ViewEvent::Button("toggle-all".into()), &host.invocation()).unwrap();
+
+    assert_eq!(
+        rows(&mut BranchCleaner::default(), &host),
+        Ok(vec![row("alpha", true), row("gone", true), row("zeta", true)])
+    );
+}
+
+#[test]
+fn a_failed_load_forgets_the_stored_list() {
+    let (host, git) = install(sample());
+    open(&mut BranchCleaner::default(), &host).unwrap();
+    assert!(host.storage().contains_key("session"));
+
+    git.borrow_mut().unmerged_error = Some("fatal: boom".into());
+    open(&mut BranchCleaner::default(), &host).unwrap();
+
+    assert!(!host.storage().contains_key("session"));
+    assert!(rows(&mut BranchCleaner::default(), &host).is_err());
+}
+
+#[test]
+fn an_unreadable_stored_list_shows_the_hint_and_is_dropped() {
+    let (host, _git) = install(sample());
+    openidea_plugin::host::storage::set("session", "{not json").unwrap();
+
+    assert_eq!(
+        rows(&mut BranchCleaner::default(), &host),
+        Err("Run \"Delete Old Branches...\" from the Git branches popup or the Tools menu to list branches.".into())
+    );
+    assert!(!host.storage().contains_key("session"));
+}
+
+#[test]
+fn without_storage_the_list_still_works_in_memory() {
+    let (host, _git) = install(sample());
+    let host = host.with_capabilities(&["project.read", "vcs.read", "process:git"]);
+    let mut plugin = BranchCleaner::default();
+
+    assert_eq!(open(&mut plugin, &host), Ok(None));
+    plugin.handle(VIEW, ViewEvent::Field("row:0".into(), "true".into()), &host.invocation()).unwrap();
+
+    assert_eq!(rows(&mut plugin, &host), Ok(vec![row("alpha", true), row("gone", true), row("zeta", true)]));
 }
