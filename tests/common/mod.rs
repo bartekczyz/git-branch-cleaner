@@ -31,8 +31,15 @@ pub fn branch(name: &str) -> FakeBranch {
         track: String::new(),
         worktree: String::new(),
         merged: true,
-        sha: format!("{:0>40}", name.len()),
+        sha: fake_sha(name),
     }
+}
+
+/// A distinct 40-hex object id per name: the name's bytes in hex, zero-padded on the left.
+pub fn fake_sha(name: &str) -> String {
+    let hex: String = name.bytes().map(|b| format!("{b:02x}")).collect();
+    assert!(hex.len() <= 40, "branch name too long for a fake sha: {name}");
+    format!("{hex:0>40}")
 }
 
 impl FakeBranch {

@@ -1,7 +1,9 @@
 //! Running git in the chosen repository (host glue).
 
+use crate::messages::{FORCE_TITLE, force_body};
 use crate::model::{BranchRow, build_rows};
 use crate::refs::{self, failure_message, succeeded};
+use crate::report::Outcome;
 use openidea_plugin::host::{self, Command};
 use openidea_plugin::{Error, ProcessOutput, Project, Task};
 
@@ -78,4 +80,34 @@ fn step(task: &Task, done: u32) -> Result<(), LoadError> {
     }
     task.report(done, Some(3), None);
     Ok(())
+}
+
+/// Deletes one branch: `git branch -d`; when git refuses because the branch is not
+/// merged into HEAD, asks, then `git branch -D`.
+pub fn delete_branch(git: &Git, name: &str) -> Result<Outcome, Error> {
+    let full = format!("refs/heads/{name}");
+    let failed = |reason: String| Outcome::Failed { name: name.to_owned(), reason };
+    let tip = git.run(&["rev-parse", "--verify", "--quiet", &full])?;
+    if !succeeded(&tip) {
+        return Ok(failed("branch not found".to_owned()));
+    }
+    let sha = tip.stdout.trim().to_owned();
+    let safe = git.run(&["branch", "-d", name])?;
+    if succeeded(&safe) {
+        return Ok(Outcome::Deleted { name: name.to_owned(), sha, forced: false });
+    }
+    // Exit status 1: not an ancestor of HEAD, so `-d` refused it as not fully merged.
+    let ancestor = git.run(&["merge-base", "--is-ancestor", &full, "HEAD"])?;
+    if ancestor.status != Some(1) {
+        return Ok(failed(failure_message(&safe)));
+    }
+    if !host::confirm(FORCE_TITLE, &force_body(name))? {
+        return Ok(Outcome::Skipped { name: name.to_owned() });
+    }
+    let forced = git.run(&["branch", "-D", name])?;
+    Ok(if succeeded(&forced) {
+        Outcome::Deleted { name: name.to_owned(), sha, forced: true }
+    } else {
+        failed(failure_message(&forced))
+    })
 }

@@ -1,0 +1,162 @@
+//! Deleting the selected branches (MockHost).
+
+mod common;
+
+use common::*;
+use git_branch_cleaner::{BranchCleaner, COMMAND_DELETE_OLD_BRANCHES, VIEW};
+use openidea_plugin::mock::{MockHost, Notification};
+use openidea_plugin::views::{ViewEvent, Views};
+use openidea_plugin::{NotificationAction, NotificationLevel, Plugin};
+
+fn opened(git: FakeGit) -> (MockHost, std::rc::Rc<std::cell::RefCell<FakeGit>>, BranchCleaner) {
+    let (host, git) = install(git);
+    let mut plugin = BranchCleaner::default();
+    plugin.run_command(COMMAND_DELETE_OLD_BRANCHES, &host.invocation(), None).unwrap();
+    (host, git, plugin)
+}
+
+fn press(plugin: &mut BranchCleaner, host: &MockHost, button: &str) {
+    plugin.handle(VIEW, ViewEvent::Button(button.into()), &host.invocation()).unwrap();
+}
+
+fn check(plugin: &mut BranchCleaner, host: &MockHost, index: usize, checked: bool) {
+    let event = ViewEvent::Field(format!("row:{index}"), checked.to_string());
+    plugin.handle(VIEW, event, &host.invocation()).unwrap();
+}
+
+fn deleting_calls(host: &MockHost) -> Vec<Vec<String>> {
+    git_calls(host).into_iter().filter(|c| c[0] != "version" && c[0] != "for-each-ref").collect()
+}
+
+fn calls(items: &[&[&str]]) -> Vec<Vec<String>> {
+    items.iter().map(|c| c.iter().map(|s| (*s).to_owned()).collect()).collect()
+}
+
+// `fake_sha` of each name, spelled out so a swapped or misderived tip is caught.
+const GONE_SHA: &str = "00000000000000000000000000000000676f6e65";
+const ZETA_SHA: &str = "000000000000000000000000000000007a657461";
+const ALPHA_SHA: &str = "000000000000000000000000000000616c706861";
+
+#[test]
+fn deletes_merged_branches_with_a_safe_delete() {
+    let (host, git, mut plugin) = opened(sample());
+
+    press(&mut plugin, &host, "delete");
+
+    assert_eq!(
+        deleting_calls(&host),
+        calls(&[
+            &["rev-parse", "--verify", "--quiet", "refs/heads/gone"],
+            &["branch", "-d", "gone"],
+            &["rev-parse", "--verify", "--quiet", "refs/heads/zeta"],
+            &["branch", "-d", "zeta"],
+        ])
+    );
+    let notes = host.notifications_with_actions();
+    assert_eq!(notes.len(), 1);
+    assert_eq!(
+        notes[0].notification,
+        Notification {
+            level: NotificationLevel::Info,
+            title: "Delete Old Branches".into(),
+            body: "Deleted 2 branches: gone, zeta".into(),
+        }
+    );
+    assert_eq!(
+        notes[0].actions,
+        vec![
+            NotificationAction::new("Restore", "restore-branches")
+                .argument(format!(r#"{{"root":"/repo","branches":[["gone","{GONE_SHA}"],["zeta","{ZETA_SHA}"]]}}"#))
+        ]
+    );
+    let titles: Vec<String> = host.tasks().into_iter().map(|t| t.title).collect();
+    assert_eq!(titles, vec!["Loading branch info...", "Deleting branches...", "Loading branch info..."]);
+    assert_eq!(host.tasks()[1].reports, vec![(0, Some(2), Some("gone".into())), (1, Some(2), Some("zeta".into()))]);
+    assert!(git.borrow().branches.iter().all(|b| b.name != "gone" && b.name != "zeta"));
+    assert_eq!(rows(&mut plugin, &host), Ok(vec![row("alpha", false)]), "reloaded after deleting");
+}
+
+#[test]
+fn an_unmerged_branch_is_force_deleted_after_confirmation() {
+    let (host, _git, mut plugin) = opened(sample());
+    check(&mut plugin, &host, 0, true);
+    host.answer_next_prompt(Some(&["ok"]));
+
+    press(&mut plugin, &host, "delete");
+
+    assert_eq!(
+        deleting_calls(&host)[..4],
+        calls(&[
+            &["rev-parse", "--verify", "--quiet", "refs/heads/alpha"],
+            &["branch", "-d", "alpha"],
+            &["merge-base", "--is-ancestor", "refs/heads/alpha", "HEAD"],
+            &["branch", "-D", "alpha"],
+        ])[..]
+    );
+    let body = &host.notifications()[0].body;
+    assert_eq!(body, "Deleted 3 branches: alpha (forced), gone, zeta");
+    assert!(host.notifications_with_actions()[0].actions[0].argument.as_deref().unwrap().contains(ALPHA_SHA));
+    assert_eq!(rows(&mut plugin, &host), Err("No local branches without a tracked branch.".into()));
+}
+
+#[test]
+fn a_declined_force_delete_keeps_the_branch() {
+    let (host, git, mut plugin) = opened(sample());
+    check(&mut plugin, &host, 0, true);
+    // No scripted answer: the confirmation is dismissed.
+
+    press(&mut plugin, &host, "delete");
+
+    assert!(!deleting_calls(&host).iter().any(|c| c[..2] == ["branch", "-D"]));
+    assert_eq!(host.notifications()[0].body, "Deleted 2 branches: gone, zeta\nKept 1 branch not fully merged: alpha");
+    assert!(git.borrow().branches.iter().any(|b| b.name == "alpha"));
+    assert_eq!(rows(&mut plugin, &host), Ok(vec![row("alpha", false)]));
+}
+
+#[test]
+fn other_git_failures_are_reported_without_forcing() {
+    let (host, _git, mut plugin) = opened(FakeGit {
+        delete_error: Some(("zeta".into(), "error: cannot lock ref 'refs/heads/zeta'".into())),
+        ..sample()
+    });
+
+    press(&mut plugin, &host, "delete");
+
+    assert_eq!(
+        deleting_calls(&host)[2..],
+        calls(&[
+            &["rev-parse", "--verify", "--quiet", "refs/heads/zeta"],
+            &["branch", "-d", "zeta"],
+            &["merge-base", "--is-ancestor", "refs/heads/zeta", "HEAD"],
+        ])[..]
+    );
+    assert_eq!(
+        host.notifications(),
+        vec![
+            Notification {
+                level: NotificationLevel::Info,
+                title: "Delete Old Branches".into(),
+                body: "Deleted 1 branch: gone".into()
+            },
+            Notification {
+                level: NotificationLevel::Error,
+                title: "Branch Deletion Failed".into(),
+                body: "zeta: error: cannot lock ref 'refs/heads/zeta'".into()
+            },
+        ]
+    );
+    assert_eq!(rows(&mut plugin, &host), Ok(vec![row("alpha", false), row("zeta", true)]));
+}
+
+#[test]
+fn nothing_checked_deletes_nothing() {
+    let (host, _git, mut plugin) = opened(sample());
+    check(&mut plugin, &host, 1, false);
+    check(&mut plugin, &host, 2, false);
+
+    press(&mut plugin, &host, "delete");
+
+    assert!(deleting_calls(&host).is_empty());
+    assert!(host.notifications().is_empty());
+    assert_eq!(host.tasks().len(), 1, "only the initial load");
+}

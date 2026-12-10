@@ -10,9 +10,12 @@ pub mod ui;
 
 use crate::git::{Git, LoadError};
 use crate::messages::*;
-use crate::model::{Session, parse_row_key, select_repository, set_checked, toggle_all};
+use crate::model::{Session, checked_names, parse_row_key, select_repository, set_checked, toggle_all};
+use crate::report::{RestorePlan, Summary, encode_restore, run_batch, summarize};
 use openidea_plugin::views::{View, ViewEvent, Viewport, Views};
-use openidea_plugin::{Error, Invocation, NotificationLevel, Plugin, Project, host, register_plugin};
+use openidea_plugin::{
+    Error, Invocation, NotificationAction, NotificationLevel, Plugin, Project, host, register_plugin,
+};
 
 pub const VIEW: &str = "branches";
 pub const COMMAND_DELETE_OLD_BRANCHES: &str = "delete-old-branches";
@@ -60,6 +63,7 @@ impl Views for BranchCleaner {
                 Ok(())
             }
             ViewEvent::Button(id) if id == ui::BUTTON_REFRESH => self.refresh(ctx),
+            ViewEvent::Button(id) if id == ui::BUTTON_DELETE => self.delete_selected(ctx),
             _ => Ok(()),
         };
         host::refresh_view(VIEW);
@@ -111,6 +115,29 @@ impl BranchCleaner {
             }
         }
     }
+
+    /// "Delete selected": deletes the checked branches, reports, reloads.
+    fn delete_selected(&mut self, ctx: &Invocation) -> Result<(), Error> {
+        let Some(session) = &self.session else { return Ok(()) };
+        let names = checked_names(&session.rows);
+        if names.is_empty() {
+            return Ok(());
+        }
+        let root = session.root.clone();
+        let project = window_project(ctx)?;
+        let git = Git::new(&project, &root);
+        let task = host::begin_task(DELETING_TASK, true);
+        let total = names.len() as u32;
+        let (outcomes, not_processed) = run_batch(
+            &names,
+            || task.is_cancelled(),
+            |i, name| task.report(i as u32, Some(total), Some(name)),
+            |name| git::delete_branch(&git, name),
+        );
+        drop(task);
+        notify_deleted(&summarize(&outcomes, not_processed), &root)?;
+        self.load(&project, root)
+    }
 }
 
 /// The window's project and the repository to clean, `None` when there is none.
@@ -145,6 +172,26 @@ fn report_load_error(e: LoadError) -> Result<(), Error> {
         LoadError::Host(e) => return Err(e),
     };
     host::notify(NotificationLevel::Error, title, &body);
+    Ok(())
+}
+
+/// The batch's Info notification (with Restore when something was deleted) and Error one.
+fn notify_deleted(summary: &Summary, root: &str) -> Result<(), Error> {
+    if let Some(body) = &summary.info {
+        let plan = RestorePlan { root: root.to_owned(), branches: summary.restore.clone() };
+        match (!plan.branches.is_empty()).then(|| encode_restore(&plan)).flatten() {
+            Some(arg) => host::notify_with_actions(
+                NotificationLevel::Info,
+                DELETED_TITLE,
+                body,
+                &[NotificationAction::new(RESTORE_ACTION, COMMAND_RESTORE_BRANCHES).argument(arg)],
+            )?,
+            None => host::notify(NotificationLevel::Info, DELETED_TITLE, body),
+        }
+    }
+    if let Some(body) = &summary.error {
+        host::notify(NotificationLevel::Error, DELETE_FAILED_TITLE, body);
+    }
     Ok(())
 }
 
