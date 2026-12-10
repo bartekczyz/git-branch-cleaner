@@ -1,0 +1,51 @@
+Git Branch Cleaner
+==================
+
+An [OpenIDEA](https://github.com/l0ng-ai/openidea) plugin that deletes local Git branches you no longer need: branches that have no upstream, or whose upstream branch is gone from the remote.
+
+Usage
+-----
+
+1. Run **Delete Old Branches...** from the Git branches popup, the **Tools** menu or Find Action.
+2. The **Branch Cleaner** tool window lists the local branches without a tracked branch: no upstream configured, or an upstream that no longer exists (`[gone]`). The current branch and branches checked out in other worktrees are never listed. Branches already merged into HEAD are checked; the others are unchecked.
+3. Adjust the checkboxes (**Select all** / **Select none** toggles every row), then press **Delete selected**.
+   - Each branch is deleted with `git branch -d`. If git refuses because the branch is not fully merged into HEAD, you are asked before it is force-deleted with `git branch -D`.
+   - Deletion runs as a cancellable background task; a notification lists what was deleted, kept or failed.
+4. **Restore** in that notification re-creates the deleted branches at the commits they pointed to.
+
+Which repository: from the Git branches popup, the popup's repository; otherwise the only repository of the project, else the one containing the selected file or the active editor, else the one containing the project root (the same rules choose when the popup offers several).
+
+Requirements: OpenIDEA 0.1.59 or newer (plugin API 1.22) and git 2.23 or newer.
+
+Permissions
+-----------
+
+| Capability | Why |
+|---|---|
+| `project.read` | Finds the project's root folder to pick the repository. |
+| `vcs.read` | Lists the project's Git repositories and the repository chosen in the Git menu. |
+| `process:git` (high risk) | Runs `git` to list branches, check which are merged into HEAD, delete the ones you select and restore them. |
+
+Development
+-----------
+
+~~~sh
+rustup target add wasm32-wasip2
+cargo test                      # unit tests, MockHost flow tests, real-git contract test
+cargo clippy --all-targets -- -D warnings
+openidea-plugin build           # -> dist/plugin.wasm, validated like an install
+openidea-plugin link            # load this folder: Settings › Plugins › Review Permissions… › Allow
+openidea-plugin pack            # -> bartek.git-branch-cleaner-0.1.0.oiplugin
+~~~
+
+Layout: `src/refs.rs`, `src/model.rs`, `src/report.rs` and `src/ui.rs` are pure logic (no IDE calls); `src/git.rs` and `src/lib.rs` talk to the IDE through the `openidea-plugin` SDK.
+
+Credits
+-------
+
+Git Branch Cleaner ports the feature set of [gitcleaner](https://github.com/polivkadev/gitcleaner) by Pavel Polivka, an IntelliJ plugin licensed under the Apache License 2.0. This is an independent re-implementation written from a description of its behaviour; no code was copied. It is not affiliated with or endorsed by the original author.
+
+License
+-------
+
+Apache License 2.0, see [LICENSE](LICENSE).
