@@ -6,7 +6,7 @@ An [OpenIDEA](https://github.com/l0ng-ai/openidea) plugin that deletes local Git
 Usage
 -----
 
-1. Run **Delete Old Branches...** from the Git branches popup, the **Tools** menu or Find Action.
+1. Run **Delete Old Branches...** from the Git branches popup, the **Tools** menu, Find Action, or with **⌃⌘B** (Ctrl+Cmd+B; Ctrl+Win/Super+B on Windows/Linux — rebind in **Settings › Keymap**).
 2. The **Branch Cleaner** tool window lists the local branches without a tracked branch: no upstream configured, or an upstream that no longer exists (`[gone]`). The current branch and branches checked out in other worktrees are never listed. Branches already merged into HEAD are checked; the others are unchecked.
 3. Adjust the checkboxes (**Select all** / **Select none** toggles every row), then press **Delete selected**.
    - Each branch is deleted with `git branch -d`. If git refuses because the branch is not fully merged into HEAD, you are asked before it is force-deleted with `git branch -D`.

@@ -27,6 +27,10 @@ title = "Restore Deleted Branches"
 category = "Git"
 hidden = true
 
+[[contributes.keymaps]]
+command = "delete-old-branches"
+key = "Ctrl+Meta+B"
+
 [[contributes.menus]]
 menu = "git.branches.popup"
 command = "delete-old-branches"
