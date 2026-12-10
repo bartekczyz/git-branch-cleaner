@@ -2,7 +2,9 @@
 //! Host glue lives here and in `git`; `refs`, `model`, `report` and `ui` are pure.
 
 pub mod messages;
+pub mod model;
 pub mod refs;
+pub mod ui;
 
 use crate::messages::EMPTY_HINT;
 use openidea_plugin::views::{View, Viewport, Views};
