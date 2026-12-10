@@ -1,0 +1,42 @@
+id = "bartek.git-branch-cleaner"
+name = "Git Branch Cleaner"
+version = "0.1.0"
+description = "Deletes local Git branches that have no upstream or whose upstream is gone. Branches already merged into HEAD are pre-selected; unmerged ones are force-deleted only after confirmation."
+license = "Apache-2.0"
+categories = ["vcs"]
+engines.openidea = "^1.22"
+wasm = "dist/plugin.wasm"
+activation = ["on-view:branches"]
+
+[capabilities]
+required = ["project.read", "vcs.read", "process:git"]
+
+[capabilities.reasons]
+"project.read" = "Finds the project's root folder to pick the repository."
+"vcs.read" = "Lists the project's Git repositories and the repository chosen in the Git menu."
+"process:git" = "Lists local branches, checks which are merged into HEAD, deletes the ones you select and restores them on request."
+
+[[contributes.commands]]
+id = "delete-old-branches"
+title = "Delete Old Branches..."
+category = "Git"
+
+[[contributes.commands]]
+id = "restore-branches"
+title = "Restore Deleted Branches"
+category = "Git"
+hidden = true
+
+[[contributes.menus]]
+menu = "git.branches.popup"
+command = "delete-old-branches"
+
+[[contributes.menus]]
+menu = "tools"
+command = "delete-old-branches"
+
+[[contributes.views]]
+id = "branches"
+title = "Branch Cleaner"
+icon = "branch"
+location = "right"
