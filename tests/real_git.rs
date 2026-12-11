@@ -1,7 +1,7 @@
 //! Checks the git formats and parsing against the real git on this machine, in a
 //! throw-away repository. Skipped when git is not installed.
 
-use git_branch_cleaner::git::PLAIN_DIFF;
+use git_branch_cleaner::git::{LOG_OPTIONS, PLAIN_DIFF};
 use git_branch_cleaner::refs::{
     BRANCH_FORMAT, REFNAME_FORMAT, candidate_names, first_literal_pathspec, parse_branches, parse_deleted_tip,
     parse_patch_id, parse_patch_ids, parse_prunable_worktrees, parse_ref_names,
@@ -153,8 +153,7 @@ fn squash_merged(repo: &Path, name: &str) -> bool {
     let names =
         stdout(git(repo, &["diff", "--name-only", "-z", "--no-renames", "--ignore-submodules=none", base, &full]));
     let range = format!("{base}..HEAD");
-    let mut log_args =
-        [&["log", "-p"][..], &PLAIN_DIFF, &["--full-diff", "--format=commit%x20%H", &range, "--"]].concat();
+    let mut log_args = [&["log", "-p"][..], &PLAIN_DIFF, &LOG_OPTIONS, &[&range, "--"]].concat();
     let pathspec = first_literal_pathspec(&names).expect("a path");
     log_args.push(&pathspec);
     let log = stdout(git(repo, &log_args));
@@ -170,6 +169,8 @@ fn squash_merges_are_detected_with_real_git() {
     let repo = base.join("repo");
     let write = |file: &str, text: &str| std::fs::write(repo.join(file), text).unwrap();
     ok(&repo, &["init", "-q", "-b", "main"]);
+    // A common setting that fails `log --full-diff` with one path unless `--no-follow`.
+    ok(&repo, &["config", "log.follow", "true"]);
     write("a.txt", "one\n");
     ok(&repo, &["add", "."]);
     ok(&repo, &["commit", "-q", "-m", "first"]);
@@ -232,16 +233,33 @@ fn squash_merges_are_detected_with_real_git() {
     ok(&repo, &["checkout", "-q", "main"]);
     ok(&repo, &["merge", "-q", "--squash", "pictures"]);
     ok(&repo, &["commit", "-q", "-m", "squash pictures"]);
+    // `carried`: squash-merged into `rel`, merged into main, which already had its first
+    // file as is (so history simplification of that path alone skips `rel`).
+    ok(&repo, &["checkout", "-q", "-b", "carried", "main"]);
+    write("c1.txt", "same\n");
+    write("c2.txt", "more\n");
+    ok(&repo, &["add", "."]);
+    ok(&repo, &["commit", "-q", "-m", "carried"]);
+    ok(&repo, &["checkout", "-q", "-b", "rel", "main"]);
+    ok(&repo, &["merge", "-q", "--squash", "carried"]);
+    ok(&repo, &["commit", "-q", "-m", "squash carried"]);
+    ok(&repo, &["checkout", "-q", "main"]);
+    write("c1.txt", "same\n");
+    ok(&repo, &["add", "."]);
+    ok(&repo, &["commit", "-q", "-m", "c1 on main"]);
+    ok(&repo, &["merge", "-q", "--no-ff", "-m", "merge rel", "rel"]);
+    ok(&repo, &["branch", "-d", "rel"]);
 
     let unmerged = parse_ref_names(&ok(&repo, &["for-each-ref", "--no-merged=HEAD", REFNAME_FORMAT, "refs/heads"]));
     assert_eq!(
         unmerged.unwrap().into_iter().collect::<Vec<_>>(),
-        vec!["image", "indented", "pending", "pictures", "reverted", "squashed"]
+        vec!["carried", "image", "indented", "pending", "pictures", "reverted", "squashed"]
     );
     assert!(!squash_merged(&repo, "indented"), "a whitespace-only change is a change");
     assert!(!squash_merged(&repo, "image"), "a binary change is a change");
     assert!(squash_merged(&repo, "pictures"), "binary files are compared by blob id");
     assert!(squash_merged(&repo, "squashed"));
+    assert!(squash_merged(&repo, "carried"), "through a merge");
     assert!(squash_merged(&repo, "reverted"), "no net change");
     assert!(!squash_merged(&repo, "pending"));
 

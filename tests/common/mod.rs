@@ -2,7 +2,7 @@
 #![allow(dead_code)]
 
 use git_branch_cleaner::BranchCleaner;
-use git_branch_cleaner::git::PLAIN_DIFF;
+use git_branch_cleaner::git::{LOG_OPTIONS, PLAIN_DIFF};
 use openidea_plugin::mock::MockHost;
 use openidea_plugin::views::{Body, FieldValue, View, Views};
 use openidea_plugin::{Error, ProcessOutput, RepositoryInfo};
@@ -294,10 +294,17 @@ impl FakeGit {
                 let b = self.resolve(tip).expect("a branch");
                 ok((0..b.more_files).fold(format!("{}\0", b.name), |names, i| format!("{names}other-{i}\0")))
             }
-            ["log", "-p", "--full-diff", "--format=commit%x20%H", range, "--", paths @ ..]
-                if [format!("{MERGE_BASE}..HEAD"), format!("{MERGE_BASE}..{HEAD_SHA}")]
-                    .contains(&range.to_string()) =>
-            {
+            [
+                "log",
+                "-p",
+                "--no-follow",
+                "--full-history",
+                "--full-diff",
+                "--format=commit%x20%H",
+                range,
+                "--",
+                paths @ ..,
+            ] if [format!("{MERGE_BASE}..HEAD"), format!("{MERGE_BASE}..{HEAD_SHA}")].contains(&range.to_string()) => {
                 // Path-limited: the commits touching those paths (a branch changes the file
                 // named like it), whole.
                 let touches = |b: &FakeBranch| paths.contains(&format!(":(literal){}", b.name).as_str());
@@ -416,9 +423,7 @@ fn head_patch_ids_of(head: &str, tip: &str, name: &str) -> Vec<Vec<String>> {
     let path = format!(":(literal){name}");
     vec![
         strings(&["diff", "--name-only", "-z", "--no-renames", "--ignore-submodules=none", MERGE_BASE, tip]),
-        strings(
-            &[&["log", "-p"][..], &PLAIN_DIFF, &["--full-diff", "--format=commit%x20%H", &range, "--", &path]].concat(),
-        ),
+        strings(&[&["log", "-p"][..], &PLAIN_DIFF, &LOG_OPTIONS, &[&range, "--", &path]].concat()),
         strings(&["patch-id", "--verbatim"]),
     ]
 }

@@ -51,6 +51,12 @@ impl<'a> Git<'a> {
 pub const PLAIN_DIFF: [&str; 6] =
     ["--no-color", "--no-ext-diff", "--no-textconv", "--full-index", "--ignore-submodules=none", "--submodule=short"];
 
+/// Options of `git log -p` in the squash check, after [`PLAIN_DIFF`]: whole commits
+/// (`--full-diff`) that touch the path, every one even behind a merge whose first
+/// parent has the same file (`--full-history`), and no `log.follow`, which fails with
+/// `--full-diff`.
+pub const LOG_OPTIONS: [&str; 4] = ["--no-follow", "--full-history", "--full-diff", "--format=commit%x20%H"];
+
 /// `git patch-id` mode of the squash check: `--verbatim` keeps whitespace, so a branch
 /// whose only difference is whitespace is not merged. git without it fails the check,
 /// which then answers "not merged".
@@ -179,7 +185,7 @@ fn head_patch_ids(git: &Git, base: &str, head: &str, tip: &str) -> Result<Option
     let Some(names) = git.output(&names_args, None)? else { return Ok(None) };
     let pathspec = refs::first_literal_pathspec(&names);
     let range = format!("{base}..{head}");
-    let mut log_args = [&["log", "-p"][..], &PLAIN_DIFF, &["--full-diff", "--format=commit%x20%H", &range]].concat();
+    let mut log_args = [&["log", "-p"][..], &PLAIN_DIFF, &LOG_OPTIONS, &[&range]].concat();
     if let Some(pathspec) = &pathspec {
         log_args.extend(["--", pathspec.as_str()]);
     }
