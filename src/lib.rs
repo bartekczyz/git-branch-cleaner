@@ -84,15 +84,17 @@ impl Views for BranchCleaner {
 
 impl BranchCleaner {
     /// The list shown in `ctx`'s project; after an idle reclaim or in another project's
-    /// window, read back from that project's storage (see [`stored_session`]).
+    /// window, read back from that project's storage (see [`stored_session`]). `None`
+    /// while its repository is not one of the project's, however it was loaded.
     fn session(&mut self, ctx: &Invocation) -> Option<&mut Session> {
-        let project = ctx.project();
-        let project_root = project.as_ref().and_then(|p| p.root().ok());
+        let project = ctx.project()?;
+        let project_root = project.root().ok();
         if self.session.is_none() || self.project != project_root {
-            self.session = project.as_ref().zip(project_root.as_deref()).and_then(|(p, r)| stored_session(ctx, p, r));
+            self.session = project_root.as_deref().and_then(stored_session);
             self.project = project_root;
         }
-        self.session.as_mut()
+        let session = self.session.as_mut()?;
+        is_project_repository(ctx, &project, &session.root).then_some(session)
     }
 
     /// Replaces the list shown in `project` and stores it.
@@ -252,18 +254,23 @@ fn session_key(project_root: &str) -> String {
     format!("{SESSION_KEY_PREFIX}{project_root}")
 }
 
-/// The list [`BranchCleaner::save`] kept for `project`, if its repository is still one
-/// of the project's (as [`resolve`] finds them). An unreadable one is deleted.
-fn stored_session(ctx: &Invocation, project: &Project, project_root: &str) -> Option<Session> {
+/// The list [`BranchCleaner::save`] kept for the project at `project_root`. An
+/// unreadable one is deleted.
+fn stored_session(project_root: &str) -> Option<Session> {
     let key = session_key(project_root);
     let text = host::storage::get(&key).ok()??;
-    let Some(session) = decode_session(&text) else {
+    let session = decode_session(&text);
+    if session.is_none() {
         let _ = host::storage::delete(&key);
-        return None;
-    };
-    let in_git_menu = ctx.git_action_context().is_some_and(|g| g.repositories.contains(&session.root));
-    let in_project = || project.vcs_roots().is_ok_and(|roots| roots.contains(&session.root));
-    (in_git_menu || in_project()).then_some(session)
+    }
+    session
+}
+
+/// Whether `root` is still one of the project's repositories (as [`resolve`] finds them).
+fn is_project_repository(ctx: &Invocation, project: &Project, root: &str) -> bool {
+    let root = root.to_owned();
+    ctx.git_action_context().is_some_and(|g| g.repositories.contains(&root))
+        || project.vcs_roots().is_ok_and(|roots| roots.contains(&root))
 }
 
 /// The window's project and the repository to clean, `None` when there is none.

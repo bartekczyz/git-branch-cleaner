@@ -453,3 +453,18 @@ fn a_stored_list_of_a_repository_the_project_no_longer_has_is_not_shown() {
 
     assert!(rows(&mut BranchCleaner::default(), &host).is_err());
 }
+
+#[test]
+fn a_loaded_list_of_a_repository_the_project_no_longer_has_is_not_acted_on() {
+    let (host, git) = install(sample());
+    let mut plugin = BranchCleaner::default();
+    open(&mut plugin, &host).unwrap();
+    let runs = host.process_runs().len();
+
+    host.set_vcs_repositories(vec![RepositoryInfo { root: "/repo/other".into(), ..Default::default() }]);
+    plugin.handle(VIEW, ViewEvent::Button("delete".into()), &host.invocation()).unwrap();
+
+    assert_eq!(host.process_runs().len(), runs, "no git runs");
+    assert_eq!(git.borrow().branches.len(), 6, "nothing deleted");
+    assert!(rows(&mut plugin, &host).is_err(), "the same instance shows no list");
+}
