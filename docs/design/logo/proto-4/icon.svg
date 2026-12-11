@@ -1,9 +1,0 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="24" height="24" fill="none" stroke-linecap="round" stroke-linejoin="round">
-  <!-- Enso Sweep: one brush circle sweeps around the repo; the stale branch exits through the gap -->
-  <path d="M19.2 6.2 C 16 2.4 9.8 1.9 5.9 5.2 C 1.7 8.8 1.6 15.4 5.5 19 C 9 22.3 14.8 22.4 18.4 19.2 C 19.6 18.1 20.4 16.9 20.9 15.6 C 19.9 16.9 18.9 17.9 17.6 18.6 C 14.3 20.6 9.8 20.2 7.1 17.5 C 4.2 14.6 4.3 9.6 7.4 6.8 C 10.6 3.9 15.6 4.2 19.2 6.2 Z" fill="#E07A1F"/>
-  <path d="M10 8 V16" stroke="#2F3237" stroke-width="2.25"/>
-  <circle cx="10" cy="8" r="2" fill="#2F3237"/>
-  <circle cx="10" cy="16" r="2" fill="#2F3237"/>
-  <path d="M10 13.5 C 10 11.5 13 11 16.5 11" stroke="#2F3237" stroke-width="2.25"/>
-  <circle cx="20.5" cy="11" r="2" fill="#2F3237"/>
-</svg>
