@@ -170,6 +170,14 @@ pub fn is_safe_branch_name(name: &str) -> bool {
     !name.is_empty() && !name.starts_with('-') && !name.chars().any(|c| c.is_ascii_whitespace() || c.is_ascii_control())
 }
 
+/// The tip `git -c core.abbrev=<n> branch -d|-D <name>` says it deleted
+/// ("Deleted branch <name> (was <id>).", in any language): the last full object id in
+/// its output, so a branch named like one does not count. `None` for a symbolic branch,
+/// which prints its target instead.
+pub fn parse_deleted_tip(stdout: &str) -> Option<String> {
+    stdout.split(|c: char| !c.is_ascii_hexdigit()).rfind(|word| is_object_id(word)).map(str::to_owned)
+}
+
 /// A full SHA-1 (40) or SHA-256 (64) object id in hex.
 pub fn is_object_id(id: &str) -> bool {
     matches!(id.len(), 40 | 64) && id.bytes().all(|b| b.is_ascii_hexdigit())
@@ -348,6 +356,18 @@ mod tests {
         assert_eq!(parse_patch_id(&format!("\n{id}\n")), Some(id.into()));
         assert_eq!(parse_patch_id(""), None, "no diff, no id");
         assert_eq!(parse_patch_id("fatal: oops\n"), None, "not an id");
+    }
+
+    #[test]
+    fn reads_the_deleted_tip() {
+        let a = "a".repeat(40);
+        let b = "b".repeat(64);
+        assert_eq!(parse_deleted_tip(&format!("Deleted branch x (was {a}).\n")), Some(a.clone()));
+        assert_eq!(parse_deleted_tip(&format!("Branch x entfernt (war {b}).\n")), Some(b));
+        assert_eq!(parse_deleted_tip(&format!("Deleted branch {a} (was {}).\n", "c".repeat(40))), Some("c".repeat(40)));
+        assert_eq!(parse_deleted_tip("Deleted branch alias (was refs/heads/main).\n"), None);
+        assert_eq!(parse_deleted_tip(&format!("Deleted branch x (was {}).\n", &a[..12])), None, "abbreviated");
+        assert_eq!(parse_deleted_tip(""), None);
     }
 
     #[test]

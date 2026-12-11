@@ -3,8 +3,8 @@
 
 use git_branch_cleaner::git::PLAIN_DIFF;
 use git_branch_cleaner::refs::{
-    BRANCH_FORMAT, REFNAME_FORMAT, candidate_names, literal_pathspecs, parse_branches, parse_patch_id, parse_patch_ids,
-    parse_prunable_worktrees, parse_ref_names,
+    BRANCH_FORMAT, REFNAME_FORMAT, candidate_names, literal_pathspecs, parse_branches, parse_deleted_tip,
+    parse_patch_id, parse_patch_ids, parse_prunable_worktrees, parse_ref_names,
 };
 use std::collections::BTreeSet;
 use std::io::Write;
@@ -135,8 +135,6 @@ fn formats_and_parsing_match_real_git() {
     assert_eq!(git(&repo, &["merge-base", "--is-ancestor", "refs/heads/unmerged", "HEAD"]).status.code(), Some(1));
     assert_eq!(git(&repo, &["merge-base", "--is-ancestor", "refs/heads/local", "HEAD"]).status.code(), Some(0));
     assert_eq!(git(&repo, &["branch", "-d", "in-worktree"]).status.code(), Some(1), "checked out elsewhere");
-    let worktree = ok(&repo, &["for-each-ref", "--format=%(worktreepath)", "refs/heads/in-worktree"]);
-    assert!(!worktree.trim().is_empty(), "the force delete sees it is checked out");
 
     std::fs::remove_dir_all(&base).ok();
 }
@@ -238,19 +236,12 @@ fn squash_merges_are_detected_with_real_git() {
     assert!(squash_merged(&repo, "reverted"), "no net change");
     assert!(!squash_merged(&repo, "pending"));
 
-    // What deleting relies on: `-d` refuses a squash-merged branch; the force delete
-    // (`git::force_delete`) removes only the expected tip, then the branch's settings.
+    // What deleting relies on: `-d` refuses a squash-merged branch, `-D` deletes it and
+    // prints the tip it deleted in full.
     assert_eq!(git(&repo, &["branch", "-d", "squashed"]).status.code(), Some(1));
-    assert_eq!(ok(&repo, &["for-each-ref", "--format=%(worktreepath)", "refs/heads/squashed"]), "\n");
     let tip = ok(&repo, &["rev-parse", "--verify", "--quiet", "refs/heads/squashed"]).trim().to_owned();
-    let other = ok(&repo, &["rev-parse", "HEAD"]).trim().to_owned();
-    assert!(!git(&repo, &["update-ref", "-d", "refs/heads/squashed", &other]).status.success(), "moved");
-    assert!(git(&repo, &["rev-parse", "--verify", "--quiet", "refs/heads/squashed"]).status.success(), "kept");
-    ok(&repo, &["config", "branch.squashed.description", "x"]);
-    assert!(git(&repo, &["update-ref", "-d", "refs/heads/squashed", &tip]).status.success());
-    assert!(git(&repo, &["config", "--remove-section", "branch.squashed"]).status.success());
-    assert!(!git(&repo, &["rev-parse", "--verify", "--quiet", "refs/heads/squashed"]).status.success());
-    assert!(!git(&repo, &["config", "branch.squashed.description"]).status.success());
+    let deleted = ok(&repo, &["-c", "core.abbrev=40", "branch", "-D", "squashed"]);
+    assert_eq!(parse_deleted_tip(&deleted), Some(tip));
 
     std::fs::remove_dir_all(&base).ok();
 }
@@ -284,6 +275,40 @@ fn branches_of_missing_worktrees_with_real_git() {
     ok(&repo, &["worktree", "prune"]);
     ok(&repo, &["branch", "-d", "stale"]);
     assert_eq!(git(&repo, &["branch", "-d", "locked"]).status.code(), Some(1), "a locked worktree is kept");
+
+    std::fs::remove_dir_all(&base).ok();
+}
+
+#[test]
+fn git_keeps_its_own_delete_guards_with_real_git() {
+    if git_missing() {
+        return;
+    }
+    let base = scratch();
+    let repo = base.join("repo");
+    ok(&repo, &["init", "-q", "-b", "main"]);
+    ok(&repo, &["commit", "-q", "--allow-empty", "-m", "first"]);
+    let main = ok(&repo, &["rev-parse", "main"]).trim().to_owned();
+
+    // A symbolic branch: `-d` deletes the alias only, and prints its target, not a tip.
+    ok(&repo, &["symbolic-ref", "refs/heads/alias", "refs/heads/main"]);
+    let deleted = ok(&repo, &["-c", "core.abbrev=40", "branch", "-d", "alias"]);
+    assert_eq!(parse_deleted_tip(&deleted), None, "{deleted}");
+    assert_eq!(ok(&repo, &["rev-parse", "--verify", "--quiet", "refs/heads/main"]).trim(), main, "main is kept");
+
+    // A branch being rebased: HEAD is detached, so it looks like a candidate (no
+    // worktree), and is reachable from HEAD; git still refuses to delete it.
+    ok(&repo, &["checkout", "-q", "-b", "feature"]);
+    std::fs::write(repo.join("file"), "x").unwrap();
+    ok(&repo, &["add", "file"]);
+    ok(&repo, &["commit", "-q", "-m", "on feature"]);
+    assert!(!git(&repo, &["rebase", "--exec", "false", "main"]).status.success(), "stops after the pick");
+    let branches = parse_branches(&ok(&repo, &["for-each-ref", BRANCH_FORMAT, "refs/heads"])).unwrap();
+    assert!(candidate_names(&branches, &BTreeSet::new()).contains(&"feature".to_owned()));
+    assert!(git(&repo, &["merge-base", "--is-ancestor", "refs/heads/feature", "HEAD"]).status.success());
+    assert_eq!(git(&repo, &["branch", "-d", "feature"]).status.code(), Some(1));
+    assert_eq!(git(&repo, &["branch", "-D", "feature"]).status.code(), Some(1));
+    ok(&repo, &["rebase", "--abort"]);
 
     std::fs::remove_dir_all(&base).ok();
 }

@@ -202,19 +202,26 @@ fn object_id(git: &Git, rev: &str) -> Result<Option<String>, Error> {
     Ok(succeeded(&out).then(|| out.stdout.trim().to_owned()))
 }
 
-/// Deletes one branch: `git branch -d`; when git refuses, a branch listed as `squashed`
-/// (see [`crate::model::Merged::Squashed`]) that the squash check, run again now on its
-/// tip, still finds merged is force-deleted right away; any other one only when it is
-/// not merged into HEAD and the user confirms. A force delete removes only the tip that
-/// was checked or confirmed (see [`force_delete`]).
+/// Deletes one branch at the tip read first: `git branch -d`; when git refuses a branch
+/// HEAD does not reach, one listed as `squashed` (see [`crate::model::Merged::Squashed`])
+/// that the squash check, run again now on that tip, still finds merged is
+/// force-deleted right away; any other one only when the user confirms. git's own
+/// checks stay (checked out, rebased or bisected anywhere; symbolic branches), and each
+/// delete is held to that tip (see [`verified`]).
 pub fn delete_branch(git: &Git, name: &str, squashed: bool) -> Result<Outcome, Error> {
     let failed = |reason: String| Outcome::Failed { name: name.to_owned(), reason };
     let Some(sha) = object_id(git, &format!("refs/heads/{name}"))? else {
         return Ok(failed("branch not found".to_owned()));
     };
-    let safe = git.run(&["branch", "-d", name])?;
+    let safe = branch_delete(git, name, "-d", &sha)?;
     if succeeded(&safe) {
-        return Ok(Outcome::Deleted { name: name.to_owned(), sha, forced: false });
+        return verified(git, name, sha, &safe, false);
+    }
+    // Exit status 1: not an ancestor of HEAD, so `-d` refused it as not fully merged;
+    // any other refusal (e.g. checked out) is final.
+    let ancestor = git.run(&["merge-base", "--is-ancestor", &sha, "HEAD"])?;
+    if ancestor.status != Some(1) {
+        return Ok(failed(failure_message(&safe)));
     }
     // The list may be old (it outlives the instance): trust only a fresh check, of
     // pinned commits so the proof cannot be about other ones than those deleted.
@@ -225,36 +232,40 @@ pub fn delete_branch(git: &Git, name: &str, squashed: bool) -> Result<Outcome, E
         // Merged by a squash merge: `-d` cannot see that, but nothing is lost.
         return force_delete(git, name, sha, false);
     }
-    // Exit status 1: not an ancestor of HEAD, so `-d` refused it as not fully merged.
-    let ancestor = git.run(&["merge-base", "--is-ancestor", &sha, "HEAD"])?;
-    if ancestor.status != Some(1) {
-        return Ok(failed(failure_message(&safe)));
-    }
     if !host::confirm(FORCE_TITLE, &force_body(name))? {
         return Ok(Outcome::Skipped { name: name.to_owned() });
     }
     force_delete(git, name, sha, true)
 }
 
-/// `git branch -D name`, but only while it still points at `sha`: a branch that moved
-/// since it was checked or confirmed fails and is kept, and Restore re-creates exactly
-/// what was deleted. `forced` is reported as is.
+/// `git branch <flag> <name>`, printing the deleted tip in full (as long as `sha`).
+fn branch_delete(git: &Git, name: &str, flag: &str, sha: &str) -> Result<ProcessOutput, Error> {
+    git.run(&["-c", &format!("core.abbrev={}", sha.len()), "branch", flag, name])
+}
+
+/// `git branch -D`, held to `sha` like `-d` (see [`verified`]).
 fn force_delete(git: &Git, name: &str, sha: String, forced: bool) -> Result<Outcome, Error> {
-    let full = format!("refs/heads/{name}");
-    let failed = |reason: String| Ok(Outcome::Failed { name: name.to_owned(), reason });
-    // `update-ref` does not refuse a checked-out branch as `branch -D` does.
-    let worktree = git.run(&["for-each-ref", "--format=%(worktreepath)", &full])?;
-    if !succeeded(&worktree) {
-        return failed(failure_message(&worktree));
+    let out = branch_delete(git, name, "-D", &sha)?;
+    if !succeeded(&out) {
+        return Ok(Outcome::Failed { name: name.to_owned(), reason: failure_message(&out) });
     }
-    if let Some(path) = worktree.stdout.lines().find(|line| !line.is_empty()) {
-        return failed(format!("checked out in worktree {path}"));
-    }
-    let deleted = git.run(&["update-ref", "-d", &full, &sha])?;
-    if !succeeded(&deleted) {
-        return failed(failure_message(&deleted));
-    }
-    // Its settings, as `branch -D` removes them; most branches have none.
-    let _ = git.run(&["config", "--remove-section", &format!("branch.{name}")]);
-    Ok(Outcome::Deleted { name: name.to_owned(), sha, forced })
+    verified(git, name, sha, &out, forced)
+}
+
+/// What a successful `git branch -d|-D` (`out`) did: deleted the branch at `sha`, the
+/// tip that was checked or confirmed; or, when the branch moved in the meantime, deleted
+/// another tip, which is re-created at once and reported as a failure. A symbolic
+/// branch prints no tip; it counts as deleted at `sha`, the commit it pointed at.
+fn verified(git: &Git, name: &str, sha: String, out: &ProcessOutput, forced: bool) -> Result<Outcome, Error> {
+    let Some(tip) = refs::parse_deleted_tip(&out.stdout).filter(|tip| *tip != sha) else {
+        return Ok(Outcome::Deleted { name: name.to_owned(), sha, forced });
+    };
+    let reason = match git.run(&["branch", name, &tip]) {
+        Ok(restored) if succeeded(&restored) => format!("moved to {tip} while being deleted; re-created there"),
+        Ok(restored) => {
+            format!("moved to {tip} while being deleted; re-creating it failed: {}", failure_message(&restored))
+        }
+        Err(e) => format!("moved to {tip} while being deleted; re-creating it failed: {e}"),
+    };
+    Ok(Outcome::Failed { name: name.to_owned(), reason })
 }

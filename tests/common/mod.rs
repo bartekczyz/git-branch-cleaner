@@ -107,7 +107,7 @@ pub struct FakeGit {
     pub branches: Vec<FakeBranch>,
     /// stderr of a failing `for-each-ref --no-merged=HEAD`.
     pub unmerged_error: Option<String>,
-    /// Branch whose `git branch -d` fails for another reason, with this stderr.
+    /// Branch whose `git branch -d|-D` fails for another reason, with this stderr.
     pub delete_error: Option<(String, String)>,
     /// Branch whose restore (`git branch <name> <sha>`) is cancelled by the host.
     pub restore_cancelled: Option<String>,
@@ -119,9 +119,9 @@ pub struct FakeGit {
     pub prune_error: Option<String>,
     /// `git worktree prune` is cancelled by the host.
     pub prune_cancelled: bool,
-    /// `(command, branch)`: once that git command has answered, the branch gets a new,
-    /// unmerged commit (another process committed in the meantime).
-    pub advance_after: Option<(String, String)>,
+    /// `(command, branch, merged)`: once that git command has answered, the branch moves
+    /// to a new commit, reachable from HEAD or not (another process in the meantime).
+    pub advance_after: Option<(String, String, bool)>,
 }
 
 impl Default for FakeGit {
@@ -162,17 +162,12 @@ impl FakeGit {
         }
     }
 
-    fn remove(&mut self, name: &str) -> Result<ProcessOutput, Error> {
-        self.branches.retain(|b| b.name != name);
-        ok(format!("Deleted branch {name}.\n"))
-    }
-
     pub fn run(&mut self, args: &[String], stdin: Option<&str>) -> Result<ProcessOutput, Error> {
         let answer = self.answer(args, stdin);
-        if self.advance_after.as_ref().is_some_and(|(command, _)| args.get(2) == Some(command)) {
-            let (_, name) = self.advance_after.take().unwrap();
+        if self.advance_after.as_ref().is_some_and(|(command, ..)| args.get(2) == Some(command)) {
+            let (_, name, merged) = self.advance_after.take().unwrap();
             let b = self.branches.iter_mut().find(|b| b.name == name).unwrap();
-            (b.sha, b.merged, b.squashed) = (fake_sha("advanced"), false, false);
+            (b.sha, b.merged, b.squashed) = (fake_sha("advanced"), merged, false);
         }
         answer
     }
@@ -221,7 +216,12 @@ impl FakeGit {
                     None => exit(1, ""),
                 }
             }
-            ["branch", "-d", name] => {
+            ["merge-base", "--is-ancestor", tip, "HEAD"] => match self.resolve(tip) {
+                Some(b) if b.merged => exit(0, ""),
+                Some(_) => exit(1, ""),
+                None => exit(128, "fatal: Not a valid object name"),
+            },
+            ["-c", "core.abbrev=40", "branch", flag @ ("-d" | "-D"), name] => {
                 if let Some((failing, stderr)) = &self.delete_error
                     && failing == name
                 {
@@ -231,30 +231,15 @@ impl FakeGit {
                     Some(b) if !b.worktree.is_empty() => {
                         exit(1, &format!("error: cannot delete branch '{name}' used by worktree at '{}'", b.worktree))
                     }
-                    Some(b) if b.merged => self.remove(name),
+                    Some(b) if b.merged || *flag == "-D" => {
+                        let sha = b.sha.clone();
+                        self.branches.retain(|b| b.name != *name);
+                        ok(format!("Deleted branch {name} (was {sha}).\n"))
+                    }
                     Some(_) => exit(1, &format!("error: the branch '{name}' is not fully merged")),
                     None => exit(1, &format!("error: branch '{name}' not found")),
                 }
             }
-            ["merge-base", "--is-ancestor", tip, "HEAD"] => match self.resolve(tip) {
-                Some(b) if b.merged => exit(0, ""),
-                Some(_) => exit(1, ""),
-                None => exit(128, "fatal: Not a valid object name"),
-            },
-            ["for-each-ref", "--format=%(worktreepath)", full] => {
-                ok(self.resolve(full).map(|b| format!("{}\n", b.worktree)).unwrap_or_default())
-            }
-            ["update-ref", "-d", full, expected] => {
-                let name = full.strip_prefix("refs/heads/").unwrap();
-                match self.find(name) {
-                    Some(b) if b.sha == *expected => self.remove(name),
-                    Some(b) => {
-                        exit(128, &format!("fatal: cannot lock ref '{full}': is at {} but expected {expected}", b.sha))
-                    }
-                    None => exit(128, &format!("fatal: cannot lock ref '{full}': unable to resolve reference")),
-                }
-            }
-            ["config", "--remove-section", _] => exit(128, "fatal: no such section"),
             ["worktree", "list", "--porcelain"] => {
                 if self.worktree_list_fails {
                     return exit(129, "error: unknown option `porcelain'");

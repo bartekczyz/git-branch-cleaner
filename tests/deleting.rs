@@ -53,9 +53,9 @@ fn deletes_merged_branches_with_a_safe_delete() {
         deleting_calls(&host),
         calls(&[
             &["rev-parse", "--verify", "--quiet", "refs/heads/gone"],
-            &["branch", "-d", "gone"],
+            &delete("-d", "gone"),
             &["rev-parse", "--verify", "--quiet", "refs/heads/zeta"],
-            &["branch", "-d", "zeta"],
+            &delete("-d", "zeta"),
         ])
     );
     let notes = host.notifications_with_actions();
@@ -91,13 +91,12 @@ fn an_unmerged_branch_is_force_deleted_after_confirmation() {
     press(&mut plugin, &host, "delete");
 
     assert_eq!(
-        deleting_calls(&host)[..5],
+        deleting_calls(&host)[..4],
         calls(&[
             &["rev-parse", "--verify", "--quiet", "refs/heads/alpha"],
-            &["branch", "-d", "alpha"],
+            &delete("-d", "alpha"),
             &["merge-base", "--is-ancestor", ALPHA_SHA, "HEAD"],
-            &["update-ref", "-d", "refs/heads/alpha", ALPHA_SHA],
-            &["config", "--remove-section", "branch.alpha"],
+            &delete("-D", "alpha"),
         ])[..]
     );
     let body = &host.notifications()[0].body;
@@ -114,7 +113,7 @@ fn a_declined_force_delete_keeps_the_branch() {
 
     press(&mut plugin, &host, "delete");
 
-    assert!(!deleting_calls(&host).iter().any(|c| c[0] == "update-ref"));
+    assert!(!deleting_calls(&host).contains(&strings(&delete("-D", "alpha"))));
     assert_eq!(host.notifications()[0].body, "Deleted 2 branches: gone, zeta\nKept 1 branch not fully merged: alpha");
     assert!(git.borrow().branches.iter().any(|b| b.name == "alpha"));
     assert_eq!(rows(&mut plugin, &host), Ok(vec![row("alpha", false)]));
@@ -133,7 +132,7 @@ fn other_git_failures_are_reported_without_forcing() {
         deleting_calls(&host)[2..],
         calls(&[
             &["rev-parse", "--verify", "--quiet", "refs/heads/zeta"],
-            &["branch", "-d", "zeta"],
+            &delete("-d", "zeta"),
             &["merge-base", "--is-ancestor", ZETA_SHA, "HEAD"],
         ])[..]
     );
@@ -187,11 +186,7 @@ fn a_squash_merged_branch_is_deleted_without_asking() {
             pinned_start("squashed"),
             pinned_squash_check("squashed"),
             pinned_head_patch_ids("squashed"),
-            calls(&[
-                &["for-each-ref", "--format=%(worktreepath)", "refs/heads/squashed"],
-                &["update-ref", "-d", "refs/heads/squashed", &fake_sha("squashed")],
-                &["config", "--remove-section", "branch.squashed"],
-            ]),
+            calls(&[&delete("-D", "squashed")]),
         ]
         .concat(),
         "re-checked against the repository as it is now"
@@ -203,58 +198,96 @@ fn a_squash_merged_branch_is_deleted_without_asking() {
     assert!(git.borrow().branches.iter().all(|b| b.name != "squashed"));
 }
 
-/// The tip, the safe delete and HEAD, before a squash-merged branch is proven again.
+/// `git branch <flag> <name>`, printing the deleted tip in full.
+fn delete<'a>(flag: &'a str, name: &'a str) -> [&'a str; 5] {
+    ["-c", "core.abbrev=40", "branch", flag, name]
+}
+
+#[test]
+fn a_merged_branch_moved_before_deleting_is_re_created() {
+    let (host, git, mut plugin) = opened(sample());
+    // Moves to another commit HEAD reaches right after its tip was read.
+    git.borrow_mut().advance_after = Some(("rev-parse".into(), "gone".into(), true));
+
+    press(&mut plugin, &host, "delete");
+
+    let moved = fake_sha("advanced");
+    assert!(git.borrow().branches.iter().any(|b| b.name == "gone" && b.sha == moved), "back where it was");
+    let notes = host.notifications_with_actions();
+    assert_eq!(notes[0].notification.body, "Deleted 1 branch: zeta");
+    assert_eq!(
+        notes[0].actions[0].argument.as_deref(),
+        Some(format!(r#"{{"root":"/repo","branches":[["zeta","{ZETA_SHA}"]]}}"#).as_str()),
+        "Restore re-creates only what was deleted"
+    );
+    assert_eq!(host.notifications()[1].body, format!("gone: moved to {moved} while being deleted; re-created there"));
+}
+
+#[test]
+fn a_merged_branch_checked_out_since_listing_is_kept() {
+    let (host, git, mut plugin) = opened(sample());
+    git.borrow_mut().branches.iter_mut().find(|b| b.name == "gone").unwrap().worktree = "/repo-new".into();
+
+    press(&mut plugin, &host, "delete");
+
+    assert!(git.borrow().branches.iter().any(|b| b.name == "gone"));
+    assert!(!deleting_calls(&host).contains(&strings(&delete("-D", "gone"))), "never forced");
+    assert_eq!(
+        host.notifications()[1].body,
+        "gone: error: cannot delete branch 'gone' used by worktree at '/repo-new'"
+    );
+}
+
+/// The tip, the merge check and HEAD, before a squash-merged branch is proven again.
 fn pinned_start(name: &str) -> Vec<Vec<String>> {
     let full = format!("refs/heads/{name}");
     calls(&[
         &["rev-parse", "--verify", "--quiet", &full],
-        &["branch", "-d", name],
+        &delete("-d", name),
+        &["merge-base", "--is-ancestor", &fake_sha(name), "HEAD"],
         &["rev-parse", "--verify", "--quiet", "HEAD"],
     ])
 }
 
 #[test]
-fn a_branch_moved_during_the_squash_check_is_kept() {
+fn a_branch_moved_during_the_squash_check_is_re_created() {
     let mut git = sample();
     git.branches.retain(|b| b.name != "gone" && b.name != "zeta");
     git.branches.push(branch("squashed").squashed());
     let (host, git, mut plugin) = opened(git);
     // Another process commits to the branch while HEAD's log is read.
-    git.borrow_mut().advance_after = Some(("log".into(), "squashed".into()));
+    git.borrow_mut().advance_after = Some(("log".into(), "squashed".into(), false));
 
     press(&mut plugin, &host, "delete");
 
     let moved = fake_sha("advanced");
-    assert!(git.borrow().branches.iter().any(|b| b.name == "squashed" && b.sha == moved), "the new tip is kept");
+    assert!(git.borrow().branches.iter().any(|b| b.name == "squashed" && b.sha == moved), "back where it was");
     let notes = host.notifications();
     assert_eq!(notes.len(), 1, "{notes:?}");
     assert_eq!(notes[0].level, NotificationLevel::Error);
-    assert_eq!(
-        notes[0].body,
-        format!(
-            "squashed: fatal: cannot lock ref 'refs/heads/squashed': is at {moved} but expected {}",
-            fake_sha("squashed")
-        )
-    );
+    assert_eq!(notes[0].body, format!("squashed: moved to {moved} while being deleted; re-created there"));
     assert!(host.notifications_with_actions().iter().all(|n| n.actions.is_empty()), "nothing to restore");
 }
 
 #[test]
-fn a_branch_moved_while_confirming_is_kept() {
+fn a_branch_moved_while_confirming_is_re_created() {
     let (host, git, mut plugin) = opened(sample());
     check(&mut plugin, &host, 1, false);
     check(&mut plugin, &host, 2, false);
     check(&mut plugin, &host, 0, true);
     host.answer_next_prompt(Some(&["ok"]));
     // Moves right before the question: the user confirms deleting the old tip.
-    git.borrow_mut().advance_after = Some(("merge-base".into(), "alpha".into()));
+    git.borrow_mut().advance_after = Some(("merge-base".into(), "alpha".into(), false));
 
     press(&mut plugin, &host, "delete");
 
     assert!(git.borrow().branches.iter().any(|b| b.name == "alpha" && b.sha == fake_sha("advanced")));
     let notes = host.notifications();
     assert_eq!(notes.len(), 1, "{notes:?}");
-    assert!(notes[0].body.starts_with("alpha: fatal: cannot lock ref 'refs/heads/alpha'"), "{notes:?}");
+    assert_eq!(
+        notes[0].body,
+        format!("alpha: moved to {} while being deleted; re-created there", fake_sha("advanced"))
+    );
 }
 
 #[test]
@@ -269,7 +302,10 @@ fn a_branch_checked_out_since_listing_is_not_force_deleted() {
     press(&mut plugin, &host, "delete");
 
     assert!(git.borrow().branches.iter().any(|b| b.name == "alpha"));
-    assert!(!deleting_calls(&host).iter().any(|c| c[0] == "update-ref"));
+    assert_eq!(
+        host.notifications()[0].body,
+        "alpha: error: cannot delete branch 'alpha' used by worktree at '/repo-new'"
+    );
 }
 
 /// git calls of the delete batch started after `before` runs (up to the reload).
@@ -293,13 +329,7 @@ fn a_branch_no_longer_squash_merged_asks_before_forcing() {
 
     assert_eq!(
         batch_calls(&host, before),
-        [
-            pinned_start("squashed"),
-            pinned_squash_check("squashed"),
-            pinned_head_patch_ids("squashed"),
-            calls(&[&["merge-base", "--is-ancestor", &fake_sha("squashed"), "HEAD"]]),
-        ]
-        .concat()
+        [pinned_start("squashed"), pinned_squash_check("squashed"), pinned_head_patch_ids("squashed"),].concat()
     );
     assert_eq!(host.notifications()[0].body, "Kept 1 branch not fully merged: squashed");
     assert!(git.borrow().branches.iter().any(|b| b.name == "squashed"));
