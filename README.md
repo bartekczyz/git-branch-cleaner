@@ -40,7 +40,7 @@ cargo test                      # unit tests, MockHost flow tests, real-git cont
 cargo clippy --all-targets -- -D warnings
 openidea-plugin build           # -> dist/plugin.wasm, validated like an install
 openidea-plugin link            # load this folder: Settings › Plugins › Review Permissions… › Allow
-openidea-plugin pack            # -> bartek.git-branch-cleaner-0.1.1.oiplugin
+openidea-plugin pack            # -> bartek.git-branch-cleaner-0.1.2.oiplugin
 ~~~
 
 Layout: `src/refs.rs`, `src/model.rs`, `src/report.rs` and `src/ui.rs` are pure logic (no IDE calls); `src/git.rs` and `src/lib.rs` talk to the IDE through the `openidea-plugin` SDK.
