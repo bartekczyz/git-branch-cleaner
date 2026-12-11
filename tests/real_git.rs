@@ -223,15 +223,24 @@ fn squash_merges_are_detected_with_real_git() {
     ok(&repo, &["checkout", "-q", "image"]);
     std::fs::write(repo.join("g.bin"), [0u8, 9, 9, 3]).unwrap();
     ok(&repo, &["commit", "-q", "-am", "new image"]);
+    // `pictures`: binary files only, squash-merged (their contents are not diffed).
+    ok(&repo, &["checkout", "-q", "-b", "pictures", "main"]);
+    std::fs::write(repo.join("h.bin"), [0u8, 5, 5, 5]).unwrap();
+    ok(&repo, &["rm", "-q", "g.bin"]);
+    ok(&repo, &["add", "."]);
+    ok(&repo, &["commit", "-q", "-m", "pictures"]);
     ok(&repo, &["checkout", "-q", "main"]);
+    ok(&repo, &["merge", "-q", "--squash", "pictures"]);
+    ok(&repo, &["commit", "-q", "-m", "squash pictures"]);
 
     let unmerged = parse_ref_names(&ok(&repo, &["for-each-ref", "--no-merged=HEAD", REFNAME_FORMAT, "refs/heads"]));
     assert_eq!(
         unmerged.unwrap().into_iter().collect::<Vec<_>>(),
-        vec!["image", "indented", "pending", "reverted", "squashed"]
+        vec!["image", "indented", "pending", "pictures", "reverted", "squashed"]
     );
     assert!(!squash_merged(&repo, "indented"), "a whitespace-only change is a change");
     assert!(!squash_merged(&repo, "image"), "a binary change is a change");
+    assert!(squash_merged(&repo, "pictures"), "binary files are compared by blob id");
     assert!(squash_merged(&repo, "squashed"));
     assert!(squash_merged(&repo, "reverted"), "no net change");
     assert!(!squash_merged(&repo, "pending"));

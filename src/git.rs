@@ -44,17 +44,12 @@ impl<'a> Git<'a> {
 
 /// Options of `git diff` / `git log -p` in the squash check: plain, complete output
 /// whatever the user's config says, so patch ids of both sides are computed alike and
-/// every change counts — binary contents by their full blob ids, and submodule changes
-/// even with `diff.ignoreSubmodules` (an empty diff counts as merged).
-pub const PLAIN_DIFF: [&str; 7] = [
-    "--no-color",
-    "--no-ext-diff",
-    "--no-textconv",
-    "--binary",
-    "--full-index",
-    "--ignore-submodules=none",
-    "--submodule=short",
-];
+/// every change counts: binary files by their full blob ids (`--full-index`, which
+/// `patch-id --verbatim` hashes, so their contents never count against the output
+/// limit), and submodule changes even with `diff.ignoreSubmodules` (an empty diff
+/// counts as merged).
+pub const PLAIN_DIFF: [&str; 6] =
+    ["--no-color", "--no-ext-diff", "--no-textconv", "--full-index", "--ignore-submodules=none", "--submodule=short"];
 
 /// `git patch-id` mode of the squash check: `--verbatim` keeps whitespace, so a branch
 /// whose only difference is whitespace is not merged. git without it fails the check,
