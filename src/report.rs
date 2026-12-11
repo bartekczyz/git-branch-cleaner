@@ -13,7 +13,7 @@ pub const MAX_ARGUMENT: usize = 64 << 10;
 /// What happened to one selected branch.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Outcome {
-    /// Deleted; `sha` is the tip it pointed at, `forced` when `-D` was needed.
+    /// Deleted; `sha` is the tip it pointed at, `forced` when it was force-deleted (confirmed).
     Deleted {
         name: String,
         sha: String,

@@ -12,7 +12,7 @@ pub enum Merged {
     /// Reachable from HEAD (not listed by `--no-merged=HEAD`): `git branch -d` deletes it.
     Ancestor,
     /// Not reachable, but its changes are on HEAD as one commit (a squash merge), or it
-    /// changes nothing: `git branch -d` refuses it, `-D` is safe.
+    /// changes nothing: `git branch -d` refuses it, a force delete is safe.
     Squashed,
 }
 

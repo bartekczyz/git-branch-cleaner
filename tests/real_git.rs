@@ -3,8 +3,8 @@
 
 use git_branch_cleaner::git::{LOG_OPTIONS, PLAIN_DIFF};
 use git_branch_cleaner::refs::{
-    BRANCH_FORMAT, REFNAME_FORMAT, candidate_names, first_literal_pathspec, parse_branches, parse_deleted_tip,
-    parse_patch_id, parse_patch_ids, parse_prunable_worktrees, parse_ref_names,
+    BRANCH_FORMAT, REFNAME_FORMAT, candidate_names, first_literal_pathspec, names_a_worktree, parse_branches,
+    parse_deleted_tip, parse_patch_id, parse_patch_ids, parse_prunable_worktrees, parse_ref_names,
 };
 use std::collections::BTreeSet;
 use std::io::Write;
@@ -263,12 +263,18 @@ fn squash_merges_are_detected_with_real_git() {
     assert!(squash_merged(&repo, "reverted"), "no net change");
     assert!(!squash_merged(&repo, "pending"));
 
-    // What deleting relies on: `-d` refuses a squash-merged branch, `-D` deletes it and
-    // prints the tip it deleted in full.
-    assert_eq!(git(&repo, &["branch", "-d", "squashed"]).status.code(), Some(1));
+    // What deleting relies on: `-d` refuses a squash-merged branch without naming a
+    // worktree; `update-ref -d` deletes it only at the expected tip.
+    let refused = git(&repo, &["branch", "-d", "squashed"]);
+    assert_eq!(refused.status.code(), Some(1));
+    let worktrees = ok(&repo, &["worktree", "list", "--porcelain", "-z"]);
+    assert!(!names_a_worktree(&String::from_utf8_lossy(&refused.stderr), &worktrees), "{worktrees:?}");
     let tip = ok(&repo, &["rev-parse", "--verify", "--quiet", "refs/heads/squashed"]).trim().to_owned();
-    let deleted = ok(&repo, &["-c", "core.abbrev=40", "branch", "-D", "squashed"]);
-    assert_eq!(parse_deleted_tip(&deleted), Some(tip));
+    let main = ok(&repo, &["rev-parse", "--verify", "--quiet", "refs/heads/main"]).trim().to_owned();
+    let moved = git(&repo, &["update-ref", "--no-deref", "-d", "refs/heads/squashed", &main]);
+    assert_eq!(moved.status.code(), Some(1), "another tip is kept");
+    ok(&repo, &["update-ref", "--no-deref", "-d", "refs/heads/squashed", &tip]);
+    assert!(!git(&repo, &["rev-parse", "--verify", "--quiet", "refs/heads/squashed"]).status.success());
 
     std::fs::remove_dir_all(&base).ok();
 }
@@ -333,9 +339,19 @@ fn git_keeps_its_own_delete_guards_with_real_git() {
     let branches = parse_branches(&ok(&repo, &["for-each-ref", BRANCH_FORMAT, "refs/heads"])).unwrap();
     assert!(candidate_names(&branches, &BTreeSet::new()).contains(&"feature".to_owned()));
     assert!(git(&repo, &["merge-base", "--is-ancestor", "refs/heads/feature", "HEAD"]).status.success());
-    assert_eq!(git(&repo, &["branch", "-d", "feature"]).status.code(), Some(1));
-    assert_eq!(git(&repo, &["branch", "-D", "feature"]).status.code(), Some(1));
+    let refused = git(&repo, &["branch", "-d", "feature"]);
+    assert_eq!(refused.status.code(), Some(1));
+    let worktrees = ok(&repo, &["worktree", "list", "--porcelain", "-z"]);
+    assert!(names_a_worktree(&String::from_utf8_lossy(&refused.stderr), &worktrees), "in use: {refused:?}");
     ok(&repo, &["rebase", "--abort"]);
+
+    // Checked out in another worktree, and not merged: git names that worktree.
+    ok(&repo, &["checkout", "-q", "main"]);
+    ok(&repo, &["worktree", "add", "-q", base.join("other").to_str().unwrap(), "feature"]);
+    let refused = git(&repo, &["branch", "-d", "feature"]);
+    assert_eq!(refused.status.code(), Some(1));
+    let worktrees = ok(&repo, &["worktree", "list", "--porcelain", "-z"]);
+    assert!(names_a_worktree(&String::from_utf8_lossy(&refused.stderr), &worktrees), "in use: {refused:?}");
 
     std::fs::remove_dir_all(&base).ok();
 }

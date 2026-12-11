@@ -113,6 +113,15 @@ pub fn parse_prunable_worktrees(stdout: &str) -> BTreeSet<String> {
     prunable
 }
 
+/// Whether `stderr` of a refused `git branch -d` names a worktree of `list` (`git
+/// worktree list --porcelain -z`): git refuses a branch in use (checked out, rebased or
+/// bisected there) by naming that worktree, in any language; no other refusal names one.
+pub fn names_a_worktree(stderr: &str, list: &str) -> bool {
+    list.split('\0')
+        .filter_map(|item| item.strip_prefix("worktree "))
+        .any(|path| !path.is_empty() && stderr.contains(path))
+}
+
 /// Parses a [`REFNAME_FORMAT`] listing into short branch names.
 pub fn parse_ref_names(stdout: &str) -> Result<BTreeSet<String>, String> {
     stdout.lines().filter(|line| !line.is_empty()).map(short_name).collect()
@@ -193,6 +202,17 @@ pub fn is_object_id(id: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn finds_the_worktree_git_names() {
+        let list = "worktree /repo\0HEAD 1\0branch refs/heads/main\0\0worktree /wt/feat\0HEAD 2\0detached\0\0";
+        let in_use = "error: cannot delete branch 'feat' used by worktree at '/wt/feat'\n";
+        assert!(names_a_worktree(in_use, list));
+        assert!(names_a_worktree("błąd: gałąź „feat” jest używana w „/wt/feat”", list), "in any language");
+        assert!(!names_a_worktree("error: the branch 'feat' is not fully merged\n", list));
+        assert!(!names_a_worktree(in_use, ""), "no worktrees listed");
+        assert!(!names_a_worktree(in_use, "worktree \0\0"), "an empty path names nothing");
+    }
 
     fn out(status: Option<i32>, stdout: &str, stderr: &str) -> ProcessOutput {
         ProcessOutput { status, stdout: stdout.into(), stderr: stderr.into() }

@@ -28,5 +28,5 @@ pub const RESTORE_FAILED_TITLE: &str = "Branch Restore Failed";
 
 /// Body of the force-delete confirmation for `name`.
 pub fn force_body(name: &str) -> String {
-    format!("Branch \"{name}\" is not fully merged into HEAD.\nDelete it anyway (git branch -D)?")
+    format!("Branch \"{name}\" is not fully merged into HEAD.\nDelete it anyway?")
 }

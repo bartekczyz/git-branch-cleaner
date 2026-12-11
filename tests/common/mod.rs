@@ -110,7 +110,7 @@ pub struct FakeGit {
     pub branches: Vec<FakeBranch>,
     /// stderr of a failing `for-each-ref --no-merged=HEAD`.
     pub unmerged_error: Option<String>,
-    /// Branch whose `git branch -d|-D` fails for another reason, with this stderr.
+    /// Branch whose `git branch -d` fails for another reason, with this stderr.
     pub delete_error: Option<(String, String)>,
     /// Branch whose restore (`git branch <name> <sha>`) is cancelled by the host.
     pub restore_cancelled: Option<String>,
@@ -125,6 +125,9 @@ pub struct FakeGit {
     /// `(command, branch, merged)`: once that git command has answered, the branch moves
     /// to a new commit, reachable from HEAD or not (another process in the meantime).
     pub advance_after: Option<(String, String, bool)>,
+    /// `(command, branch)`: once that git command has answered, the branch is checked
+    /// out in the worktree `/repo-new` (another process in the meantime).
+    pub check_out_after: Option<(String, String)>,
 }
 
 impl Default for FakeGit {
@@ -140,6 +143,7 @@ impl Default for FakeGit {
             prune_error: None,
             prune_cancelled: false,
             advance_after: None,
+            check_out_after: None,
         }
     }
 }
@@ -175,6 +179,10 @@ impl FakeGit {
             let (_, name, merged) = self.advance_after.take().unwrap();
             let b = self.branches.iter_mut().find(|b| b.name == name).unwrap();
             (b.sha, b.merged, b.squashed) = (fake_sha("advanced"), merged, false);
+        }
+        if self.check_out_after.as_ref().is_some_and(|(command, _)| args.get(2) == Some(command)) {
+            let (_, name) = self.check_out_after.take().unwrap();
+            self.branches.iter_mut().find(|b| b.name == name).unwrap().worktree = "/repo-new".into();
         }
         answer
     }
@@ -228,7 +236,7 @@ impl FakeGit {
                 Some(_) => exit(1, ""),
                 None => exit(128, "fatal: Not a valid object name"),
             },
-            ["-c", "core.abbrev=40", "branch", flag @ ("-d" | "-D"), name] => {
+            ["-c", "core.abbrev=40", "branch", "-d", name] => {
                 if let Some((failing, stderr)) = &self.delete_error
                     && failing == name
                 {
@@ -238,7 +246,7 @@ impl FakeGit {
                     Some(b) if !b.worktree.is_empty() => {
                         exit(1, &format!("error: cannot delete branch '{name}' used by worktree at '{}'", b.worktree))
                     }
-                    Some(b) if b.merged || *flag == "-D" => {
+                    Some(b) if b.merged => {
                         let sha = b.sha.clone();
                         self.branches.retain(|b| b.name != *name);
                         ok(format!("Deleted branch {name} (was {sha}).\n"))
@@ -265,6 +273,30 @@ impl FakeGit {
                     })
                     .collect())
             }
+            ["worktree", "list", "--porcelain", "-z"] => {
+                if self.worktree_list_fails {
+                    return exit(129, "error: unknown switch `z'");
+                }
+                let worktrees = self.branches.iter().filter(|b| !b.worktree.is_empty());
+                ok(worktrees
+                    .map(|b| format!("worktree {}\0HEAD {}\0branch refs/heads/{}\0\0", b.worktree, b.sha, b.name))
+                    .collect())
+            }
+            ["update-ref", "--no-deref", "-d", full, expected] => {
+                let Some(b) = self.resolve(full) else {
+                    return exit(1, &format!("error: cannot lock ref '{full}': unable to resolve reference '{full}'"));
+                };
+                if b.sha != *expected {
+                    return exit(
+                        1,
+                        &format!("error: cannot lock ref '{full}': is at {} but expected {expected}", b.sha),
+                    );
+                }
+                let name = b.name.clone();
+                self.branches.retain(|b| b.name != name);
+                ok(String::new())
+            }
+            ["config", "--remove-section", section] => exit(128, &format!("fatal: no such section: {section}")),
             ["worktree", "prune"] => {
                 if self.prune_cancelled {
                     return Err(Error::Cancelled);
