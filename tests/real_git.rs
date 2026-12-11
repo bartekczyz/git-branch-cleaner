@@ -135,6 +135,8 @@ fn formats_and_parsing_match_real_git() {
     assert_eq!(git(&repo, &["merge-base", "--is-ancestor", "refs/heads/unmerged", "HEAD"]).status.code(), Some(1));
     assert_eq!(git(&repo, &["merge-base", "--is-ancestor", "refs/heads/local", "HEAD"]).status.code(), Some(0));
     assert_eq!(git(&repo, &["branch", "-d", "in-worktree"]).status.code(), Some(1), "checked out elsewhere");
+    let worktree = ok(&repo, &["for-each-ref", "--format=%(worktreepath)", "refs/heads/in-worktree"]);
+    assert!(!worktree.trim().is_empty(), "the force delete sees it is checked out");
 
     std::fs::remove_dir_all(&base).ok();
 }
@@ -236,9 +238,19 @@ fn squash_merges_are_detected_with_real_git() {
     assert!(squash_merged(&repo, "reverted"), "no net change");
     assert!(!squash_merged(&repo, "pending"));
 
-    // What deleting relies on: `-d` refuses a squash-merged branch, `-D` deletes it.
+    // What deleting relies on: `-d` refuses a squash-merged branch; the force delete
+    // (`git::force_delete`) removes only the expected tip, then the branch's settings.
     assert_eq!(git(&repo, &["branch", "-d", "squashed"]).status.code(), Some(1));
-    assert!(git(&repo, &["branch", "-D", "squashed"]).status.success());
+    assert_eq!(ok(&repo, &["for-each-ref", "--format=%(worktreepath)", "refs/heads/squashed"]), "\n");
+    let tip = ok(&repo, &["rev-parse", "--verify", "--quiet", "refs/heads/squashed"]).trim().to_owned();
+    let other = ok(&repo, &["rev-parse", "HEAD"]).trim().to_owned();
+    assert!(!git(&repo, &["update-ref", "-d", "refs/heads/squashed", &other]).status.success(), "moved");
+    assert!(git(&repo, &["rev-parse", "--verify", "--quiet", "refs/heads/squashed"]).status.success(), "kept");
+    ok(&repo, &["config", "branch.squashed.description", "x"]);
+    assert!(git(&repo, &["update-ref", "-d", "refs/heads/squashed", &tip]).status.success());
+    assert!(git(&repo, &["config", "--remove-section", "branch.squashed"]).status.success());
+    assert!(!git(&repo, &["rev-parse", "--verify", "--quiet", "refs/heads/squashed"]).status.success());
+    assert!(!git(&repo, &["config", "branch.squashed.description"]).status.success());
 
     std::fs::remove_dir_all(&base).ok();
 }

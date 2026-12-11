@@ -119,7 +119,8 @@ pub fn load(git: &Git, task: &Task) -> Result<Vec<BranchRow>, LoadError> {
             return Err(LoadError::Host(Error::Cancelled));
         }
         task.report(i as u32, Some(suspects.len() as u32), Some(name));
-        if is_squash_merged(git, name)? {
+        // Unpinned refs: the result only preselects the row; deleting proves it again.
+        if is_squash_merged(git, "HEAD", &format!("refs/heads/{name}"))? {
             squashed.insert((*name).clone());
         }
     }
@@ -155,18 +156,18 @@ fn step(task: &Task, done: u32) -> Result<(), LoadError> {
     Ok(())
 }
 
-/// Whether the changes of `name`, which HEAD does not reach, are on HEAD anyway: its
-/// diff from the merge base has the patch id of a HEAD commit since that base (a squash
-/// merge), or is empty. Read-only; any failure answers `false` (the branch stays
-/// unchecked and deleting it asks first).
-fn is_squash_merged(git: &Git, name: &str) -> Result<bool, Error> {
-    let full = format!("refs/heads/{name}");
-    let Some(base) = git.output(&["merge-base", "HEAD", &full], None)? else { return Ok(false) };
+/// Whether the changes of `tip`, which `head` does not reach, are on `head` anyway: its
+/// diff from the merge base has the patch id of a `head` commit since that base (a
+/// squash merge), or is empty. Pass object ids for an answer about those commits only.
+/// Read-only; any failure answers `false` (the branch stays unchecked and deleting it
+/// asks first).
+fn is_squash_merged(git: &Git, head: &str, tip: &str) -> Result<bool, Error> {
+    let Some(base) = git.output(&["merge-base", head, tip], None)? else { return Ok(false) };
     let base = base.trim().to_owned();
     if !refs::is_object_id(&base) {
         return Ok(false);
     }
-    let diff_args = [&["diff"][..], &PLAIN_DIFF, &[&base, &full]].concat();
+    let diff_args = [&["diff"][..], &PLAIN_DIFF, &[&base, tip]].concat();
     let Some(diff) = git.output(&diff_args, None)? else { return Ok(false) };
     if diff.is_empty() {
         return Ok(true);
@@ -174,17 +175,17 @@ fn is_squash_merged(git: &Git, name: &str) -> Result<bool, Error> {
     let Some(id) = git.output(&PATCH_ID, Some(&diff))?.as_deref().and_then(refs::parse_patch_id) else {
         return Ok(false);
     };
-    Ok(head_patch_ids(git, &base, &full)?.is_some_and(|ids| ids.contains(&id)))
+    Ok(head_patch_ids(git, &base, head, tip)?.is_some_and(|ids| ids.contains(&id)))
 }
 
-/// Patch ids of HEAD's commits since `base` that touch a path `branch` changes (whole
+/// Patch ids of `head`'s commits since `base` that touch a path `tip` changes (whole
 /// commits: `--full-diff`; only they can match, and the rest of the log can be far over
 /// the output limit). `None` when git fails.
-fn head_patch_ids(git: &Git, base: &str, branch: &str) -> Result<Option<BTreeSet<String>>, Error> {
-    let names_args = ["diff", "--name-only", "-z", "--no-renames", "--ignore-submodules=none", base, branch];
+fn head_patch_ids(git: &Git, base: &str, head: &str, tip: &str) -> Result<Option<BTreeSet<String>>, Error> {
+    let names_args = ["diff", "--name-only", "-z", "--no-renames", "--ignore-submodules=none", base, tip];
     let Some(names) = git.output(&names_args, None)? else { return Ok(None) };
     let pathspecs = refs::literal_pathspecs(&names);
-    let range = format!("{base}..HEAD");
+    let range = format!("{base}..{head}");
     let mut log_args = [&["log", "-p"][..], &PLAIN_DIFF, &["--full-diff", "--format=commit%x20%H", &range]].concat();
     if !pathspecs.is_empty() && pathspecs.len() <= MAX_PATHSPECS {
         log_args.push("--");
@@ -195,44 +196,65 @@ fn head_patch_ids(git: &Git, base: &str, branch: &str) -> Result<Option<BTreeSet
     Ok(ids.as_deref().map(refs::parse_patch_ids))
 }
 
+/// The object id `rev` names now, `None` when it names none.
+fn object_id(git: &Git, rev: &str) -> Result<Option<String>, Error> {
+    let out = git.run(&["rev-parse", "--verify", "--quiet", rev])?;
+    Ok(succeeded(&out).then(|| out.stdout.trim().to_owned()))
+}
+
 /// Deletes one branch: `git branch -d`; when git refuses, a branch listed as `squashed`
-/// (see [`crate::model::Merged::Squashed`]) that the squash check, run again now, still
-/// finds merged is deleted with `git branch -D` right away; any other one only when it
-/// is not merged into HEAD and the user confirms.
+/// (see [`crate::model::Merged::Squashed`]) that the squash check, run again now on its
+/// tip, still finds merged is force-deleted right away; any other one only when it is
+/// not merged into HEAD and the user confirms. A force delete removes only the tip that
+/// was checked or confirmed (see [`force_delete`]).
 pub fn delete_branch(git: &Git, name: &str, squashed: bool) -> Result<Outcome, Error> {
-    let full = format!("refs/heads/{name}");
     let failed = |reason: String| Outcome::Failed { name: name.to_owned(), reason };
-    let tip = git.run(&["rev-parse", "--verify", "--quiet", &full])?;
-    if !succeeded(&tip) {
+    let Some(sha) = object_id(git, &format!("refs/heads/{name}"))? else {
         return Ok(failed("branch not found".to_owned()));
-    }
-    let sha = tip.stdout.trim().to_owned();
+    };
     let safe = git.run(&["branch", "-d", name])?;
     if succeeded(&safe) {
         return Ok(Outcome::Deleted { name: name.to_owned(), sha, forced: false });
     }
-    // The list may be old (it outlives the instance): trust only a fresh check.
-    if squashed && is_squash_merged(git, name)? {
+    // The list may be old (it outlives the instance): trust only a fresh check, of
+    // pinned commits so the proof cannot be about other ones than those deleted.
+    if squashed
+        && let Some(head) = object_id(git, "HEAD")?
+        && is_squash_merged(git, &head, &sha)?
+    {
         // Merged by a squash merge: `-d` cannot see that, but nothing is lost.
-        let forced = git.run(&["branch", "-D", name])?;
-        return Ok(if succeeded(&forced) {
-            Outcome::Deleted { name: name.to_owned(), sha, forced: false }
-        } else {
-            failed(failure_message(&forced))
-        });
+        return force_delete(git, name, sha, false);
     }
     // Exit status 1: not an ancestor of HEAD, so `-d` refused it as not fully merged.
-    let ancestor = git.run(&["merge-base", "--is-ancestor", &full, "HEAD"])?;
+    let ancestor = git.run(&["merge-base", "--is-ancestor", &sha, "HEAD"])?;
     if ancestor.status != Some(1) {
         return Ok(failed(failure_message(&safe)));
     }
     if !host::confirm(FORCE_TITLE, &force_body(name))? {
         return Ok(Outcome::Skipped { name: name.to_owned() });
     }
-    let forced = git.run(&["branch", "-D", name])?;
-    Ok(if succeeded(&forced) {
-        Outcome::Deleted { name: name.to_owned(), sha, forced: true }
-    } else {
-        failed(failure_message(&forced))
-    })
+    force_delete(git, name, sha, true)
+}
+
+/// `git branch -D name`, but only while it still points at `sha`: a branch that moved
+/// since it was checked or confirmed fails and is kept, and Restore re-creates exactly
+/// what was deleted. `forced` is reported as is.
+fn force_delete(git: &Git, name: &str, sha: String, forced: bool) -> Result<Outcome, Error> {
+    let full = format!("refs/heads/{name}");
+    let failed = |reason: String| Ok(Outcome::Failed { name: name.to_owned(), reason });
+    // `update-ref` does not refuse a checked-out branch as `branch -D` does.
+    let worktree = git.run(&["for-each-ref", "--format=%(worktreepath)", &full])?;
+    if !succeeded(&worktree) {
+        return failed(failure_message(&worktree));
+    }
+    if let Some(path) = worktree.stdout.lines().find(|line| !line.is_empty()) {
+        return failed(format!("checked out in worktree {path}"));
+    }
+    let deleted = git.run(&["update-ref", "-d", &full, &sha])?;
+    if !succeeded(&deleted) {
+        return failed(failure_message(&deleted));
+    }
+    // Its settings, as `branch -D` removes them; most branches have none.
+    let _ = git.run(&["config", "--remove-section", &format!("branch.{name}")]);
+    Ok(Outcome::Deleted { name: name.to_owned(), sha, forced })
 }

@@ -48,6 +48,9 @@ pub fn branch(name: &str) -> FakeBranch {
 /// The merge base of every branch with HEAD in the scripted repository.
 pub const MERGE_BASE: &str = "00000000000000000000000000000000000000bb";
 
+/// What HEAD points at in the scripted repository.
+pub const HEAD_SHA: &str = "000000000000000000000000000000000000000a";
+
 /// The scripted patch id of a branch's changes.
 pub fn patch_id(name: &str) -> String {
     fake_sha(name).replacen('0', "f", 1)
@@ -116,6 +119,9 @@ pub struct FakeGit {
     pub prune_error: Option<String>,
     /// `git worktree prune` is cancelled by the host.
     pub prune_cancelled: bool,
+    /// `(command, branch)`: once that git command has answered, the branch gets a new,
+    /// unmerged commit (another process committed in the meantime).
+    pub advance_after: Option<(String, String)>,
 }
 
 impl Default for FakeGit {
@@ -130,6 +136,7 @@ impl Default for FakeGit {
             worktree_list_fails: false,
             prune_error: None,
             prune_cancelled: false,
+            advance_after: None,
         }
     }
 }
@@ -147,12 +154,30 @@ impl FakeGit {
         self.branches.iter().find(|b| b.name == name)
     }
 
+    /// The branch `rev` names: `refs/heads/<name>` or its tip.
+    fn resolve(&self, rev: &str) -> Option<&FakeBranch> {
+        match rev.strip_prefix("refs/heads/") {
+            Some(name) => self.find(name),
+            None => self.branches.iter().find(|b| b.sha == rev),
+        }
+    }
+
     fn remove(&mut self, name: &str) -> Result<ProcessOutput, Error> {
         self.branches.retain(|b| b.name != name);
         ok(format!("Deleted branch {name}.\n"))
     }
 
     pub fn run(&mut self, args: &[String], stdin: Option<&str>) -> Result<ProcessOutput, Error> {
+        let answer = self.answer(args, stdin);
+        if self.advance_after.as_ref().is_some_and(|(command, _)| args.get(2) == Some(command)) {
+            let (_, name) = self.advance_after.take().unwrap();
+            let b = self.branches.iter_mut().find(|b| b.name == name).unwrap();
+            (b.sha, b.merged, b.squashed) = (fake_sha("advanced"), false, false);
+        }
+        answer
+    }
+
+    fn answer(&mut self, args: &[String], stdin: Option<&str>) -> Result<ProcessOutput, Error> {
         let args: Vec<&str> = args.iter().map(String::as_str).collect();
         let ["-C", ROOT, rest @ ..] = args.as_slice() else { panic!("git without -C {ROOT}: {args:?}") };
         // `diff` / `log -p` of patches always carry PLAIN_DIFF right after the command;
@@ -189,6 +214,7 @@ impl FakeGit {
                     ok(self.branches.iter().filter(|b| !b.merged).map(|b| format!("refs/heads/{}\n", b.name)).collect())
                 }
             },
+            ["rev-parse", "--verify", "--quiet", "HEAD"] => ok(format!("{HEAD_SHA}\n")),
             ["rev-parse", "--verify", "--quiet", full] => {
                 match full.strip_prefix("refs/heads/").and_then(|n| self.find(n)) {
                     Some(b) => ok(format!("{}\n", b.sha)),
@@ -210,19 +236,25 @@ impl FakeGit {
                     None => exit(1, &format!("error: branch '{name}' not found")),
                 }
             }
-            ["merge-base", "--is-ancestor", full, "HEAD"] => {
-                match full.strip_prefix("refs/heads/").and_then(|n| self.find(n)) {
-                    Some(b) if b.merged => exit(0, ""),
-                    Some(_) => exit(1, ""),
-                    None => exit(128, "fatal: Not a valid object name"),
+            ["merge-base", "--is-ancestor", tip, "HEAD"] => match self.resolve(tip) {
+                Some(b) if b.merged => exit(0, ""),
+                Some(_) => exit(1, ""),
+                None => exit(128, "fatal: Not a valid object name"),
+            },
+            ["for-each-ref", "--format=%(worktreepath)", full] => {
+                ok(self.resolve(full).map(|b| format!("{}\n", b.worktree)).unwrap_or_default())
+            }
+            ["update-ref", "-d", full, expected] => {
+                let name = full.strip_prefix("refs/heads/").unwrap();
+                match self.find(name) {
+                    Some(b) if b.sha == *expected => self.remove(name),
+                    Some(b) => {
+                        exit(128, &format!("fatal: cannot lock ref '{full}': is at {} but expected {expected}", b.sha))
+                    }
+                    None => exit(128, &format!("fatal: cannot lock ref '{full}': unable to resolve reference")),
                 }
             }
-            ["branch", "-D", name] => match self.find(name) {
-                Some(b) if !b.worktree.is_empty() => {
-                    exit(1, &format!("error: cannot delete branch '{name}' used by worktree at '{}'", b.worktree))
-                }
-                _ => self.remove(name),
-            },
+            ["config", "--remove-section", _] => exit(128, "fatal: no such section"),
             ["worktree", "list", "--porcelain"] => {
                 if self.worktree_list_fails {
                     return exit(129, "error: unknown option `porcelain'");
@@ -254,26 +286,24 @@ impl FakeGit {
                 }
                 ok(String::new())
             }
-            ["merge-base", "HEAD", full] => match full.strip_prefix("refs/heads/").and_then(|n| self.find(n)) {
+            ["merge-base", "HEAD" | HEAD_SHA, tip] => match self.resolve(tip) {
                 Some(_) => ok(format!("{MERGE_BASE}\n")),
                 None => exit(128, "fatal: Not a valid object name"),
             },
-            ["diff", MERGE_BASE, full] => {
-                let name = full.strip_prefix("refs/heads/").unwrap();
-                if self.diff_error.as_deref() == Some(name) {
+            ["diff", MERGE_BASE, tip] => {
+                let Some(b) = self.resolve(tip) else { return exit(128, "fatal: bad revision") };
+                let name = &b.name;
+                if self.diff_error.as_ref() == Some(name) {
                     return exit(128, "fatal: bad object");
                 }
-                match self.find(name) {
-                    Some(b) if b.empty_diff => ok(String::new()),
-                    Some(_) => ok(format!("diff --git a/{name} b/{name}\n+change\n")),
-                    None => exit(128, "fatal: bad revision"),
-                }
+                if b.empty_diff { ok(String::new()) } else { ok(format!("diff --git a/{name} b/{name}\n+change\n")) }
             }
-            ["diff", "--name-only", "-z", "--no-renames", "--ignore-submodules=none", MERGE_BASE, full] => {
-                ok(format!("{}\0", full.strip_prefix("refs/heads/").unwrap()))
+            ["diff", "--name-only", "-z", "--no-renames", "--ignore-submodules=none", MERGE_BASE, tip] => {
+                ok(format!("{}\0", self.resolve(tip).expect("a branch").name))
             }
             ["log", "-p", "--full-diff", "--format=commit%x20%H", range, "--", paths @ ..]
-                if *range == format!("{MERGE_BASE}..HEAD") =>
+                if [format!("{MERGE_BASE}..HEAD"), format!("{MERGE_BASE}..{HEAD_SHA}")]
+                    .contains(&range.to_string()) =>
             {
                 // Path-limited: the commits touching those paths (a branch changes the file
                 // named like it), whole.
@@ -360,23 +390,39 @@ pub fn rows(plugin: &mut BranchCleaner, host: &MockHost) -> Result<Vec<(String, 
     }
 }
 
-/// The read-only squash-merge check of one branch, after `for-each-ref --no-merged`.
+/// The read-only squash-merge check of one branch while listing (by ref names).
 pub fn squash_check(name: &str) -> Vec<Vec<String>> {
-    let full = format!("refs/heads/{name}");
+    squash_check_of("HEAD", &format!("refs/heads/{name}"))
+}
+
+/// The squash-merge check before deleting: of HEAD's and the branch's object ids.
+pub fn pinned_squash_check(name: &str) -> Vec<Vec<String>> {
+    squash_check_of(HEAD_SHA, &fake_sha(name))
+}
+
+fn squash_check_of(head: &str, tip: &str) -> Vec<Vec<String>> {
     vec![
-        strings(&["merge-base", "HEAD", &full]),
-        strings(&[&["diff"][..], &PLAIN_DIFF, &[MERGE_BASE, &full]].concat()),
+        strings(&["merge-base", head, tip]),
+        strings(&[&["diff"][..], &PLAIN_DIFF, &[MERGE_BASE, tip]].concat()),
         strings(&["patch-id", "--verbatim"]),
     ]
 }
 
 /// Lists the patch ids of HEAD's commits since the merge base that touch `name`'s paths.
 pub fn head_patch_ids(name: &str) -> Vec<Vec<String>> {
-    let full = format!("refs/heads/{name}");
-    let range = format!("{MERGE_BASE}..HEAD");
+    head_patch_ids_of("HEAD", &format!("refs/heads/{name}"), name)
+}
+
+/// [`head_patch_ids`] before deleting: of HEAD's and the branch's object ids.
+pub fn pinned_head_patch_ids(name: &str) -> Vec<Vec<String>> {
+    head_patch_ids_of(HEAD_SHA, &fake_sha(name), name)
+}
+
+fn head_patch_ids_of(head: &str, tip: &str, name: &str) -> Vec<Vec<String>> {
+    let range = format!("{MERGE_BASE}..{head}");
     let path = format!(":(literal){name}");
     vec![
-        strings(&["diff", "--name-only", "-z", "--no-renames", "--ignore-submodules=none", MERGE_BASE, &full]),
+        strings(&["diff", "--name-only", "-z", "--no-renames", "--ignore-submodules=none", MERGE_BASE, tip]),
         strings(
             &[&["log", "-p"][..], &PLAIN_DIFF, &["--full-diff", "--format=commit%x20%H", &range, "--", &path]].concat(),
         ),

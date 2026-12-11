@@ -91,12 +91,13 @@ fn an_unmerged_branch_is_force_deleted_after_confirmation() {
     press(&mut plugin, &host, "delete");
 
     assert_eq!(
-        deleting_calls(&host)[..4],
+        deleting_calls(&host)[..5],
         calls(&[
             &["rev-parse", "--verify", "--quiet", "refs/heads/alpha"],
             &["branch", "-d", "alpha"],
-            &["merge-base", "--is-ancestor", "refs/heads/alpha", "HEAD"],
-            &["branch", "-D", "alpha"],
+            &["merge-base", "--is-ancestor", ALPHA_SHA, "HEAD"],
+            &["update-ref", "-d", "refs/heads/alpha", ALPHA_SHA],
+            &["config", "--remove-section", "branch.alpha"],
         ])[..]
     );
     let body = &host.notifications()[0].body;
@@ -113,7 +114,7 @@ fn a_declined_force_delete_keeps_the_branch() {
 
     press(&mut plugin, &host, "delete");
 
-    assert!(!deleting_calls(&host).iter().any(|c| c[..2] == ["branch", "-D"]));
+    assert!(!deleting_calls(&host).iter().any(|c| c[0] == "update-ref"));
     assert_eq!(host.notifications()[0].body, "Deleted 2 branches: gone, zeta\nKept 1 branch not fully merged: alpha");
     assert!(git.borrow().branches.iter().any(|b| b.name == "alpha"));
     assert_eq!(rows(&mut plugin, &host), Ok(vec![row("alpha", false)]));
@@ -133,7 +134,7 @@ fn other_git_failures_are_reported_without_forcing() {
         calls(&[
             &["rev-parse", "--verify", "--quiet", "refs/heads/zeta"],
             &["branch", "-d", "zeta"],
-            &["merge-base", "--is-ancestor", "refs/heads/zeta", "HEAD"],
+            &["merge-base", "--is-ancestor", ZETA_SHA, "HEAD"],
         ])[..]
     );
     assert_eq!(
@@ -183,10 +184,14 @@ fn a_squash_merged_branch_is_deleted_without_asking() {
     assert_eq!(
         batch_calls(&host, before),
         [
-            calls(&[&["rev-parse", "--verify", "--quiet", "refs/heads/squashed"], &["branch", "-d", "squashed"]]),
-            squash_check("squashed"),
-            head_patch_ids("squashed"),
-            calls(&[&["branch", "-D", "squashed"]]),
+            pinned_start("squashed"),
+            pinned_squash_check("squashed"),
+            pinned_head_patch_ids("squashed"),
+            calls(&[
+                &["for-each-ref", "--format=%(worktreepath)", "refs/heads/squashed"],
+                &["update-ref", "-d", "refs/heads/squashed", &fake_sha("squashed")],
+                &["config", "--remove-section", "branch.squashed"],
+            ]),
         ]
         .concat(),
         "re-checked against the repository as it is now"
@@ -196,6 +201,75 @@ fn a_squash_merged_branch_is_deleted_without_asking() {
         host.notifications_with_actions()[0].actions[0].argument.as_deref().unwrap().contains(&fake_sha("squashed"))
     );
     assert!(git.borrow().branches.iter().all(|b| b.name != "squashed"));
+}
+
+/// The tip, the safe delete and HEAD, before a squash-merged branch is proven again.
+fn pinned_start(name: &str) -> Vec<Vec<String>> {
+    let full = format!("refs/heads/{name}");
+    calls(&[
+        &["rev-parse", "--verify", "--quiet", &full],
+        &["branch", "-d", name],
+        &["rev-parse", "--verify", "--quiet", "HEAD"],
+    ])
+}
+
+#[test]
+fn a_branch_moved_during_the_squash_check_is_kept() {
+    let mut git = sample();
+    git.branches.retain(|b| b.name != "gone" && b.name != "zeta");
+    git.branches.push(branch("squashed").squashed());
+    let (host, git, mut plugin) = opened(git);
+    // Another process commits to the branch while HEAD's log is read.
+    git.borrow_mut().advance_after = Some(("log".into(), "squashed".into()));
+
+    press(&mut plugin, &host, "delete");
+
+    let moved = fake_sha("advanced");
+    assert!(git.borrow().branches.iter().any(|b| b.name == "squashed" && b.sha == moved), "the new tip is kept");
+    let notes = host.notifications();
+    assert_eq!(notes.len(), 1, "{notes:?}");
+    assert_eq!(notes[0].level, NotificationLevel::Error);
+    assert_eq!(
+        notes[0].body,
+        format!(
+            "squashed: fatal: cannot lock ref 'refs/heads/squashed': is at {moved} but expected {}",
+            fake_sha("squashed")
+        )
+    );
+    assert!(host.notifications_with_actions().iter().all(|n| n.actions.is_empty()), "nothing to restore");
+}
+
+#[test]
+fn a_branch_moved_while_confirming_is_kept() {
+    let (host, git, mut plugin) = opened(sample());
+    check(&mut plugin, &host, 1, false);
+    check(&mut plugin, &host, 2, false);
+    check(&mut plugin, &host, 0, true);
+    host.answer_next_prompt(Some(&["ok"]));
+    // Moves right before the question: the user confirms deleting the old tip.
+    git.borrow_mut().advance_after = Some(("merge-base".into(), "alpha".into()));
+
+    press(&mut plugin, &host, "delete");
+
+    assert!(git.borrow().branches.iter().any(|b| b.name == "alpha" && b.sha == fake_sha("advanced")));
+    let notes = host.notifications();
+    assert_eq!(notes.len(), 1, "{notes:?}");
+    assert!(notes[0].body.starts_with("alpha: fatal: cannot lock ref 'refs/heads/alpha'"), "{notes:?}");
+}
+
+#[test]
+fn a_branch_checked_out_since_listing_is_not_force_deleted() {
+    let (host, git, mut plugin) = opened(sample());
+    check(&mut plugin, &host, 1, false);
+    check(&mut plugin, &host, 2, false);
+    check(&mut plugin, &host, 0, true);
+    host.answer_next_prompt(Some(&["ok"]));
+    git.borrow_mut().branches.iter_mut().find(|b| b.name == "alpha").unwrap().worktree = "/repo-new".into();
+
+    press(&mut plugin, &host, "delete");
+
+    assert!(git.borrow().branches.iter().any(|b| b.name == "alpha"));
+    assert!(!deleting_calls(&host).iter().any(|c| c[0] == "update-ref"));
 }
 
 /// git calls of the delete batch started after `before` runs (up to the reload).
@@ -220,10 +294,10 @@ fn a_branch_no_longer_squash_merged_asks_before_forcing() {
     assert_eq!(
         batch_calls(&host, before),
         [
-            calls(&[&["rev-parse", "--verify", "--quiet", "refs/heads/squashed"], &["branch", "-d", "squashed"]]),
-            squash_check("squashed"),
-            head_patch_ids("squashed"),
-            calls(&[&["merge-base", "--is-ancestor", "refs/heads/squashed", "HEAD"]]),
+            pinned_start("squashed"),
+            pinned_squash_check("squashed"),
+            pinned_head_patch_ids("squashed"),
+            calls(&[&["merge-base", "--is-ancestor", &fake_sha("squashed"), "HEAD"]]),
         ]
         .concat()
     );
