@@ -142,10 +142,17 @@ pub fn parse_patch_ids(stdout: &str) -> BTreeSet<String> {
         .collect()
 }
 
-/// Literal pathspecs (`:(literal)<path>`, no glob magic) for the NUL-separated paths
-/// of `git diff --name-only -z`.
-pub fn literal_pathspecs(stdout: &str) -> Vec<String> {
-    stdout.split('\0').filter(|p| !p.is_empty()).map(|p| format!(":(literal){p}")).collect()
+/// Longest argument the host passes to a process (`MAX_ARG_BYTES`).
+pub const MAX_ARG_BYTES: usize = 4096;
+
+/// A literal pathspec (`:(literal)<path>`, no glob magic) for the first of the
+/// NUL-separated paths of `git diff --name-only -z` that fits in one argument.
+pub fn first_literal_pathspec(stdout: &str) -> Option<String> {
+    stdout
+        .split('\0')
+        .filter(|p| !p.is_empty())
+        .map(|p| format!(":(literal){p}"))
+        .find(|spec| spec.len() <= MAX_ARG_BYTES)
 }
 
 /// The process exited with status 0.
@@ -382,12 +389,13 @@ mod tests {
     }
 
     #[test]
-    fn makes_literal_pathspecs() {
-        assert_eq!(
-            literal_pathspecs("a.txt\0dir/*.md\0with\nnewline\0"),
-            vec![":(literal)a.txt", ":(literal)dir/*.md", ":(literal)with\nnewline"]
-        );
-        assert!(literal_pathspecs("").is_empty());
+    fn makes_a_literal_pathspec() {
+        assert_eq!(first_literal_pathspec("dir/*.md\0a.txt\0"), Some(":(literal)dir/*.md".into()));
+        assert_eq!(first_literal_pathspec("with\nnewline\0"), Some(":(literal)with\nnewline".into()));
+        let long = "d/".repeat(MAX_ARG_BYTES);
+        assert_eq!(first_literal_pathspec(&format!("{long}\0b.txt\0")), Some(":(literal)b.txt".into()), "fits");
+        assert_eq!(first_literal_pathspec(&long), None);
+        assert_eq!(first_literal_pathspec(""), None);
     }
 
     #[test]

@@ -27,6 +27,8 @@ pub struct FakeBranch {
     pub empty_diff: bool,
     /// Its worktree folder is gone (`prunable` in `git worktree list`).
     pub stale_worktree: bool,
+    /// Other files it changes besides the one named like it.
+    pub more_files: usize,
     pub sha: String,
 }
 
@@ -41,6 +43,7 @@ pub fn branch(name: &str) -> FakeBranch {
         squashed: false,
         empty_diff: false,
         stale_worktree: false,
+        more_files: 0,
         sha: fake_sha(name),
     }
 }
@@ -163,6 +166,10 @@ impl FakeGit {
     }
 
     pub fn run(&mut self, args: &[String], stdin: Option<&str>) -> Result<ProcessOutput, Error> {
+        // The host's limits on a command (`MAX_ARGS`, `MAX_ARG_BYTES`).
+        if args.len() > 256 || args.iter().any(|a| a.len() > 4096) {
+            return Err(Error::Invalid("at most 256 arguments of at most 4096 bytes".into()));
+        }
         let answer = self.answer(args, stdin);
         if self.advance_after.as_ref().is_some_and(|(command, ..)| args.get(2) == Some(command)) {
             let (_, name, merged) = self.advance_after.take().unwrap();
@@ -284,7 +291,8 @@ impl FakeGit {
                 if b.empty_diff { ok(String::new()) } else { ok(format!("diff --git a/{name} b/{name}\n+change\n")) }
             }
             ["diff", "--name-only", "-z", "--no-renames", "--ignore-submodules=none", MERGE_BASE, tip] => {
-                ok(format!("{}\0", self.resolve(tip).expect("a branch").name))
+                let b = self.resolve(tip).expect("a branch");
+                ok((0..b.more_files).fold(format!("{}\0", b.name), |names, i| format!("{names}other-{i}\0")))
             }
             ["log", "-p", "--full-diff", "--format=commit%x20%H", range, "--", paths @ ..]
                 if [format!("{MERGE_BASE}..HEAD"), format!("{MERGE_BASE}..{HEAD_SHA}")]

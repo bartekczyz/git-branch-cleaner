@@ -3,7 +3,7 @@
 
 use git_branch_cleaner::git::PLAIN_DIFF;
 use git_branch_cleaner::refs::{
-    BRANCH_FORMAT, REFNAME_FORMAT, candidate_names, literal_pathspecs, parse_branches, parse_deleted_tip,
+    BRANCH_FORMAT, REFNAME_FORMAT, candidate_names, first_literal_pathspec, parse_branches, parse_deleted_tip,
     parse_patch_id, parse_patch_ids, parse_prunable_worktrees, parse_ref_names,
 };
 use std::collections::BTreeSet;
@@ -155,8 +155,8 @@ fn squash_merged(repo: &Path, name: &str) -> bool {
     let range = format!("{base}..HEAD");
     let mut log_args =
         [&["log", "-p"][..], &PLAIN_DIFF, &["--full-diff", "--format=commit%x20%H", &range, "--"]].concat();
-    let pathspecs = literal_pathspecs(&names);
-    log_args.extend(pathspecs.iter().map(String::as_str));
+    let pathspec = first_literal_pathspec(&names).expect("a path");
+    log_args.push(&pathspec);
     let log = stdout(git(repo, &log_args));
     parse_patch_ids(&stdout(git_input(repo, &["patch-id", "--verbatim"], &log))).contains(&id)
 }

@@ -351,6 +351,19 @@ fn squash_merged_branches_are_checked() {
 }
 
 #[test]
+fn a_squash_merged_branch_of_many_files_is_checked() {
+    // More paths than the host passes arguments to one command (256).
+    let mut git = sample();
+    git.branches.push(FakeBranch { more_files: 300, ..branch("many").squashed() });
+    let (host, _git) = install(git);
+    let mut plugin = BranchCleaner::default();
+    open(&mut plugin, &host).unwrap();
+
+    assert!(rows(&mut plugin, &host).unwrap().contains(&row("many", true)));
+    assert!(git_calls(&host).contains(&head_patch_ids("many")[1]), "HEAD's log is limited to one path");
+}
+
+#[test]
 fn a_failing_squash_check_leaves_the_branch_unchecked() {
     let mut git = sample();
     git.branches.push(branch("squashed").squashed());

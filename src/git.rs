@@ -56,10 +56,6 @@ pub const PLAIN_DIFF: [&str; 6] =
 /// which then answers "not merged".
 const PATCH_ID: [&str; 2] = ["patch-id", "--verbatim"];
 
-/// Most paths of a branch diff the squash check limits HEAD's log to; past it the log
-/// covers every path (and may exceed the output limit, which answers "not merged").
-const MAX_PATHSPECS: usize = 1000;
-
 /// Why the branch list could not be loaded.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum LoadError {
@@ -174,17 +170,18 @@ fn is_squash_merged(git: &Git, head: &str, tip: &str) -> Result<bool, Error> {
 }
 
 /// Patch ids of `head`'s commits since `base` that touch a path `tip` changes (whole
-/// commits: `--full-diff`; only they can match, and the rest of the log can be far over
-/// the output limit). `None` when git fails.
+/// commits: `--full-diff`). One path is enough: a commit with the same patch id changes
+/// the same files, so it touches every one of them; and the rest of the log can be far
+/// over the output limit, as all paths can be over the host's limit of arguments.
+/// `None` when git fails.
 fn head_patch_ids(git: &Git, base: &str, head: &str, tip: &str) -> Result<Option<BTreeSet<String>>, Error> {
     let names_args = ["diff", "--name-only", "-z", "--no-renames", "--ignore-submodules=none", base, tip];
     let Some(names) = git.output(&names_args, None)? else { return Ok(None) };
-    let pathspecs = refs::literal_pathspecs(&names);
+    let pathspec = refs::first_literal_pathspec(&names);
     let range = format!("{base}..{head}");
     let mut log_args = [&["log", "-p"][..], &PLAIN_DIFF, &["--full-diff", "--format=commit%x20%H", &range]].concat();
-    if !pathspecs.is_empty() && pathspecs.len() <= MAX_PATHSPECS {
-        log_args.push("--");
-        log_args.extend(pathspecs.iter().map(String::as_str));
+    if let Some(pathspec) = &pathspec {
+        log_args.extend(["--", pathspec.as_str()]);
     }
     let Some(log) = git.output(&log_args, None)? else { return Ok(None) };
     let ids = git.output(&PATCH_ID, Some(&log))?;
